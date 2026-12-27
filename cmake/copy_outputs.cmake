@@ -1,0 +1,21 @@
+# Best-effort post-build copy. Source trees may be mounted read-only (container validation).
+foreach(_var NORAD_EXE NORAD_DIST NORAD_SCR)
+  if(NOT DEFINED ${_var} OR "${${_var}}" STREQUAL "")
+    message(FATAL_ERROR "copy_outputs.cmake: ${_var} is required")
+  endif()
+endforeach()
+
+execute_process(COMMAND "${CMAKE_COMMAND}" -E make_directory "${NORAD_DIST}" RESULT_VARIABLE _mk)
+if(NOT _mk EQUAL 0)
+  message(WARNING "NORAD: could not create dist dir ${NORAD_DIST} (read-only source tree?); skipping dist copy")
+else()
+  execute_process(COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${NORAD_EXE}" "${NORAD_DIST}/norad-at-home.exe" RESULT_VARIABLE _cp)
+  if(NOT _cp EQUAL 0)
+    message(WARNING "NORAD: could not copy ${NORAD_EXE} to ${NORAD_DIST}; skipping dist copy")
+  endif()
+endif()
+
+execute_process(COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${NORAD_EXE}" "${NORAD_SCR}" RESULT_VARIABLE _scr)
+if(NOT _scr EQUAL 0)
+  message(WARNING "NORAD: could not copy ${NORAD_EXE} to ${NORAD_SCR}")
+endif()

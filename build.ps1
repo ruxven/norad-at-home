@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$Test, [switch]$TestWeather, [switch]$Screenshots, [switch]$Package)
+param([switch]$Test, [switch]$TestWeather, [switch]$Screenshots, [switch]$Package, [switch]$Legacy)
 
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath $PSScriptRoot
@@ -11,6 +11,40 @@ try {
     }
     if ((& g++ -dumpmachine) -notmatch '^x86_64-w64-mingw32') { throw 'An x64 MinGW-w64 compiler is required.' }
     foreach ($dir in 'build','dist') { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+
+    $cmake = Get-Command cmake -ErrorAction SilentlyContinue
+    if (-not $Legacy -and $cmake) {
+        $buildDir = 'build/cmake-win'
+        $cmakeArgs = @('-S', '.', '-B', $buildDir, '-G', 'MinGW Makefiles', '-DCMAKE_BUILD_TYPE=Release')
+        if ($Test -or $TestWeather) { $cmakeArgs += '-DNORAD_BUILD_TESTS=ON' }
+        if ($Screenshots) { $cmakeArgs += '-DNORAD_BUILD_SCREENSHOTS=ON' }
+        & cmake @cmakeArgs
+        if ($LASTEXITCODE) { throw 'CMake configure failed.' }
+        & cmake --build $buildDir --config Release --parallel
+        if ($LASTEXITCODE) { throw 'CMake build failed.' }
+
+        if ($Test -or $TestWeather) {
+            $testExe = Join-Path $buildDir 'norad_tests.exe'
+            $updateTestExe = Join-Path $buildDir 'norad_test_updater.exe'
+            if ($TestWeather) { & $testExe --weather } else { & $testExe }
+            if ($LASTEXITCODE) { throw 'HUD tests failed.' }
+            & $updateTestExe
+            if ($LASTEXITCODE) { throw 'Updater tests failed.' }
+        }
+        if ($Screenshots) {
+            New-Item -ItemType Directory -Force -Path docs | Out-Null
+            & (Join-Path $buildDir 'norad_screenshots.exe')
+            if ($LASTEXITCODE) { throw 'Could not render the HUD or retrieve the Tokyo forecast.' }
+        }
+        if (-not (Test-Path 'dist/norad-at-home.exe')) {
+            Copy-Item -LiteralPath (Join-Path $buildDir 'norad-at-home.exe') -Destination dist/norad-at-home.exe -Force
+        }
+        Copy-Item -LiteralPath dist/norad-at-home.exe -Destination build/NORAD@home.scr -Force
+        Get-Item -LiteralPath dist/norad-at-home.exe | Select-Object FullName,Length
+        if ($Package) { & .\tools\package.ps1 }
+        return
+    }
+
     $flags = @('-std=c++17','-Os','-Wall','-Wextra','-DUNICODE','-D_UNICODE',
                '-Isrc','-isystem','third_party','-finput-charset=UTF-8','-fexec-charset=UTF-8')
     $libs = @('-static','-lgdiplus','-liphlpapi','-lwinhttp','-lpdh','-lcomctl32','-lcomdlg32',

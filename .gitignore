@@ -13,3 +13,4 @@ EvangelionHUD.weather.json.*.tmp
 *.o
 .vs/
 .vscode/
+.codegraph/
