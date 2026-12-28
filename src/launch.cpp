@@ -1,18 +1,29 @@
 #include "hud.hpp"
+#include "platform/time.hpp"
+#ifndef _WIN32
+#include <chrono>
+#endif
 
 namespace hud {
 namespace {
 constexpr Tick ticksPerSecond=10000000;
+#ifdef _WIN32
 Tick seconds(FILETIME ft){
     return ((Tick(ft.dwHighDateTime)<<32)|ft.dwLowDateTime)/ticksPerSecond;
 }
-SYSTEMTIME calendar(Tick utc,bool local){
+#endif
+CalendarTime calendar(Tick utc,bool local){
+#ifdef _WIN32
     auto ticks=utc*ticksPerSecond;
     FILETIME ft{DWORD(ticks),DWORD(ticks>>32)};
     SYSTEMTIME t{},converted{};
     FileTimeToSystemTime(&ft,&t);
     if(local && SystemTimeToTzSpecificLocalTimeEx(nullptr,&t,&converted))return converted;
     return t;
+#else
+    (void)ticksPerSecond;
+    return local?localCalendarFromFileTimeSeconds(utc):calendarFromFileTimeSeconds(utc);
+#endif
 }
 bool precise(const Launch& event){
     return event.precision==L"MIN"||event.precision==L"SEC";
@@ -28,16 +39,27 @@ wstring launchDate(const Launch& event,const Config& c){
     auto t=calendar(event.utc,exact && !c.useUtc);
     auto date=format(L"%ls %02u",months[t.wMonth-1],unsigned(t.wDay));
     if(c.language!=Language::English){
+#ifdef _WIN32
         auto pattern=c.language==Language::Korean?L"M월 d일":
                      (c.language==Language::Japanese||c.language==Language::Chinese)?L"M月d日":L"dd MMM";
         wchar_t localized[32]{};
         if(GetDateFormatEx(c.locale().code,0,&t,pattern,localized,32,nullptr))date=localized;
+#else
+        if(c.language==Language::Korean||c.language==Language::Japanese||c.language==Language::Chinese)
+            date=format(L"%u月%u日",unsigned(t.wMonth),unsigned(t.wDay));
+        else {
+            static constexpr const wchar_t* shortMonths[]{L"Jan",L"Feb",L"Mar",L"Apr",L"May",L"Jun",
+                L"Jul",L"Aug",L"Sep",L"Oct",L"Nov",L"Dec"};
+            if(t.wMonth>=1 && t.wMonth<=12)
+                date=format(L"%02u %ls",unsigned(t.wDay),shortMonths[t.wMonth-1]);
+        }
+#endif
     }
     // Placeholder times for a day or part of a day must not shift the date.
     return exact?date+format(L"  %02u:%02u",unsigned(t.wHour),unsigned(t.wMinute))+(c.useUtc?L"Z":L""):date+L" UTC";
 }
 }
-SYSTEMTIME Config::displayTime(Tick utc) const {return calendar(utc,!useUtc);}
+CalendarTime Config::displayTime(Tick utc) const {return calendar(utc,!useUtc);}
 wstring Config::timeLabel(Tick utc,bool date) const {
     if(!utc)return L"—";
     auto d=displayTime(utc);
@@ -48,9 +70,14 @@ bool Launch::imminent(Tick now) const{
     return status==L"Go" && precise(*this) && utc>now && utc-now<=600;
 }
 Tick utcSeconds(){
+#ifdef _WIN32
     FILETIME ft{};
     GetSystemTimeAsFileTime(&ft);
     return seconds(ft);
+#else
+    const auto now=std::chrono::system_clock::now().time_since_epoch();
+    return static_cast<Tick>(std::chrono::duration_cast<std::chrono::seconds>(now).count())+fileTimeEpochOffsetSeconds;
+#endif
 }
 Tick parseLaunchTime(const wstring& s){
     // LL2 timestamps are ISO 8601 UTC with an optional fractional second.
@@ -62,19 +89,25 @@ Tick parseLaunchTime(const wstring& s){
         if(zone==20)return 0;
     }
     if(s.substr(zone)!=L"Z" && s.substr(zone)!=L"+00:00")return 0;
-    auto digits=[&](int p,int n=2)->WORD{
-        WORD val=0;
+    auto digits=[&](int p,int n=2)->unsigned short{
+        unsigned short val=0;
         for(int i=p;i<p+n;++i){
             if(s[i]<L'0'||s[i]>L'9')return 0xffff;
-            val=WORD(10*val+s[i]-L'0');
+            val=static_cast<unsigned short>(10*val+s[i]-L'0');
         }
         return val;
     };
-    SYSTEMTIME t{};
+    CalendarTime t{};
     t.wYear=digits(0,4);t.wMonth=digits(5);t.wDay=digits(8);
     t.wHour=digits(11);t.wMinute=digits(14);t.wSecond=digits(17);
+    if(t.wYear==0xffff || t.wMonth==0xffff || t.wDay==0xffff ||
+       t.wHour==0xffff || t.wMinute==0xffff || t.wSecond==0xffff)return 0;
+#ifdef _WIN32
     FILETIME ft{};
     return SystemTimeToFileTime(&t,&ft)?seconds(ft):0;
+#else
+    return calendarToFileTimeSeconds(t);
+#endif
 }
 double distanceMiles(double lat1,double lon1,double lat2,double lon2){
     constexpr double radians=3.14159265358979323846/180.;

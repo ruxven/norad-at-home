@@ -4,26 +4,15 @@ namespace hud {
 // Share request times only between search, the widget and the .scr.
 // A short burst bucket smooths drags. A separate rolling 24-hour ceiling
 // protects the anonymous daily allowance across restarts and longer runs.
-Tick flightAllowance(const wstring& ledger,Tick utc,unsigned retrySeconds){
+namespace {
+struct AllowanceTimes {
+    Tick next=0,blocked=0;
+    std::array<Tick,480> sent{};
+};
+// Compute remaining wait and update the bucket; sets dirty when the caller must persist.
+Tick computeAllowance(AllowanceTimes& times,Tick utc,unsigned retrySeconds,bool& dirty){
+    dirty=false;
     constexpr Tick refill=19,capacity=16;
-    struct Times {
-        Tick next=0,blocked=0;
-        std::array<Tick,480> sent{};
-    };
-    HANDLE file=CreateFileW(ledger.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,
-                            OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
-    if(file==INVALID_HANDLE_VALUE)return 60;
-    Times times{};
-    DWORD n=0;
-    if(!ReadFile(file,&times,sizeof(times),&n,nullptr) || (n && n!=sizeof(times) && n!=2*sizeof(Tick))){
-        CloseHandle(file);return 60;
-    }
-    if(n==2*sizeof(Tick)){
-        // Migrate any unrefilled debt from the previous 200-second bucket.
-        auto debt=times.next>utc?std::min<Tick>(16,(times.next-utc+199)/200):0;
-        std::fill_n(times.sent.begin(),debt,utc);
-        times.next=utc+debt*refill;
-    }
     if(times.next>utc+capacity*refill)times.next=utc+capacity*refill;
     if(times.blocked>utc+7*86400)times.blocked=0;
     auto& timespan=times.sent;
@@ -46,11 +35,67 @@ Tick flightAllowance(const wstring& ledger,Tick utc,unsigned retrySeconds){
             times.next=std::max(utc,times.next)+refill;
             *end=utc;
         }
+        dirty=true;
+    }
+    return wait;
+}
+} // namespace
+
+Tick flightAllowance(const wstring& ledger,Tick utc,unsigned retrySeconds){
+    constexpr Tick refill=19;
+#ifdef _WIN32
+    constexpr Tick capacity=16;
+#endif
+#ifdef _WIN32
+    HANDLE file=CreateFileW(ledger.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,
+                            OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(file==INVALID_HANDLE_VALUE)return 60;
+    AllowanceTimes times{};
+    DWORD n=0;
+    if(!ReadFile(file,&times,sizeof(times),&n,nullptr) || (n && n!=sizeof(times) && n!=2*sizeof(Tick))){
+        CloseHandle(file);return 60;
+    }
+    if(n==2*sizeof(Tick)){
+        // Migrate any unrefilled debt from the previous 200-second bucket.
+        auto debt=times.next>utc?std::min<Tick>(16,(times.next-utc+199)/200):0;
+        std::fill_n(times.sent.begin(),debt,utc);
+        times.next=utc+debt*refill;
+    }
+    bool dirty=false;
+    Tick wait=computeAllowance(times,utc,retrySeconds,dirty);
+    if(dirty){
         if(SetFilePointer(file,0,nullptr,FILE_BEGIN)==INVALID_SET_FILE_POINTER ||
            !WriteFile(file,&times,sizeof(times),&n,nullptr) || n!=sizeof(times))wait=60;
     }
     CloseHandle(file);
     return wait;
+#else
+    std::wstring narrow=ledger;
+    std::string path(narrow.begin(),narrow.end());
+    std::FILE* file=std::fopen(path.c_str(),"r+b");
+    if(!file)file=std::fopen(path.c_str(),"w+b");
+    if(!file)return 60;
+    AllowanceTimes times{};
+    const size_t n=std::fread(&times,sizeof(Tick),sizeof(times)/sizeof(Tick),file);
+    if(n!=0 && n!=sizeof(times)/sizeof(Tick) && n!=2){
+        std::fclose(file);return 60;
+    }
+    if(n==2){
+        // Migrate any unrefilled debt from the previous 200-second bucket.
+        auto debt=times.next>utc?std::min<Tick>(16,(times.next-utc+199)/200):0;
+        std::fill_n(times.sent.begin(),debt,utc);
+        times.next=utc+debt*refill;
+    }
+    bool dirty=false;
+    Tick wait=computeAllowance(times,utc,retrySeconds,dirty);
+    if(dirty){
+        std::rewind(file);
+        if(std::fwrite(&times,sizeof(times),1,file)!=1)wait=60;
+        std::fflush(file);
+    }
+    std::fclose(file);
+    return wait;
+#endif
 }
 
 // FAA JO 7340.2 chapter 3, sections 3 and 4. Match designators with
@@ -85,7 +130,11 @@ void Flight::identify(wstring owner,wstring model,wstring code,bool military){
         return s;
     };
     auto upper=[](wstring s){
+#ifdef _WIN32
         if(!s.empty())CharUpperBuffW(s.data(),DWORD(s.size()));
+#else
+        for(auto& ch:s) if(ch>=L'a' && ch<=L'z') ch=ch-L'a'+L'A';
+#endif
         return s;
     };
     typeCode=upper(clean(code,5));

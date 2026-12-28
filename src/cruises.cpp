@@ -122,8 +122,9 @@ MarineFeed CruiseService::combined(const Place& center,Tick utc,size_t limit) co
         // without another network call or reducing the local request size.
         for(const auto& [id,ship]:ships){
             if(ship->glyph()!=Glyph::Cruise)continue;
+            const unsigned mmsi=id; // plain local so lambda capture stays C++17
             if(std::any_of(result.mapShips.begin(),result.mapShips.end(),
-                [id](const Vessel& v){return id==v.mmsi;}))continue;
+                [mmsi](const Vessel& v){return mmsi==v.mmsi;}))continue;
             Vessel v=*ship;
             if(v.globalReport)relocateReport(origin,center,v.miles,v.bearing);
             result.distantLiners.push_back(std::move(v));

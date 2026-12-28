@@ -1,4 +1,9 @@
 #include "instruments.hpp"
+#include "platform/strings.hpp"
+#include "platform/time.hpp"
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 #include <charconv>
 #include <string_view>
 #include <math.h>
@@ -37,9 +42,14 @@ template<typename T> bool number(Field field,T& n){
 }
 wstring decode(Field field){
     if(field.empty() || field.size()>128)return {};
+#ifdef _WIN32
     wchar_t out[129]{};
     int len=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,field.data(),int(field.size()),out,128);
     return wstring(out,len);
+#else
+    wstring w=wideFromUtf8(string(field));
+    return w.size()>128?wstring():w;
+#endif
 }
 bool fields(Field line,std::array<Field,17>& parts){
     if(line.size()>1024)return false;
@@ -128,7 +138,11 @@ struct Observer {
 };
 
 std::string readFile(const wstring& path,size_t limit){
+#ifdef _WIN32
     FILE* f=_wfopen(path.c_str(),L"rb");
+#else
+    FILE* f=fopen(utf8FromWide(path).c_str(),"rb");
+#endif
     if(!f)return {};
     std::string data;
     if(!fseek(f,0,SEEK_END)){
@@ -142,12 +156,21 @@ std::string readFile(const wstring& path,size_t limit){
     return data;
 }
 bool writeFile(const wstring& path,const std::string& data){
-    auto temp=path+format(L".%lu.tmp",GetCurrentProcessId());
+    auto temp=path+format(L".%lu.tmp",static_cast<unsigned long>(processSeed()));
+#ifdef _WIN32
     FILE* f=_wfopen(temp.c_str(),L"wb");
+#else
+    FILE* f=fopen(utf8FromWide(temp).c_str(),"wb");
+#endif
     if(!f)return false;
     auto written=fwrite(data.data(),1,data.size(),f);
+#ifdef _WIN32
     if(!fclose(f) && written==data.size() && MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING))return true;
     DeleteFileW(temp.c_str());
+#else
+    if(!fclose(f) && written==data.size() && rename(utf8FromWide(temp).c_str(),utf8FromWide(path).c_str())==0)return true;
+    remove(utf8FromWide(temp).c_str());
+#endif
     return false;
 }
 }
@@ -486,6 +509,7 @@ SatelliteSky OrbitCatalog::poll(const Place& place,const wstring& path,bool hide
     const auto retryPath=path+L".retry";
     if(!a.loaded && !path.empty()){
         a.loaded=true;
+#ifdef _WIN32
         WIN32_FILE_ATTRIBUTE_DATA attrs{};
         if(GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&attrs)){
             const auto& ft=attrs.ftLastWriteTime;
@@ -495,6 +519,16 @@ SatelliteSky OrbitCatalog::poll(const Place& place,const wstring& path,bool hide
                 a.retry=stamp+interval;
             }
         }
+#else
+        struct stat st{};
+        if(stat(utf8FromWide(path).c_str(),&st)==0){
+            Tick stamp=st.st_mtime>0?static_cast<Tick>(st.st_mtime)+fileTimeEpochOffsetSeconds:0;
+            if(stamp<=utc && utc-stamp<=expiry && load(readFile(path,maxBytes))){
+                a.fetched=stamp;
+                a.retry=stamp+interval;
+            }
+        }
+#endif
         Tick retry=0;
         if(number(readFile(retryPath,32),retry) && retry<=utc+86400)a.retry=std::max(a.retry,retry);
     }
@@ -572,4 +606,15 @@ const wchar_t* SatelliteGrid::status(Tick utc) const {
     if(sky.objects.empty())return sky.hideNorad||sky.hideStarlink?L"No matching satellites":L"No satellites above horizon";
     return nullptr;
 }
+
+namespace {
+constexpr double groundRad=3.14159265358979323846/180, groundEarth=3958.76;
+}
+// The orbit feed gives slant range, not distance along the surface.
+// Resolve the line of sight into radial and horizontal components.
+double Satellite::groundMiles() const {
+    double angle=elevation*groundRad;
+    return groundEarth*std::atan2(miles*std::cos(angle),groundEarth+miles*std::sin(angle));
+}
+
 } // namespace hud

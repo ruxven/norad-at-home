@@ -7,40 +7,6 @@
 #include <set>
 
 namespace hud {
-// These are display warnings. Discard missing fields and driver sentinels.
-int Sensor::gpuWarning(int reported){
-    return reported>=50 && reported<=125?reported:85;
-}
-int Sensor::driveWarning(int warning,int over,bool solidState){
-    auto valid=[](int v){return v>=35 && v<=110;};
-    if(valid(warning))return valid(over)?std::min(warning,over):warning;
-    if(valid(over))return over;
-    return solidState?70:60;
-}
-void Cooling::filter(unsigned mask){
-    if(!(mask&bit(Temperatures)))temps.clear();
-    // The first slot stays visible while the other sensors cycle.
-    auto alert=std::find_if(temps.begin(),temps.end(),[](const Sensor& s){return s.highTemp();});
-    if(alert!=temps.end() && alert!=temps.begin())std::rotate(temps.begin(),alert,alert+1);
-    if(!(mask&bit(Fans)))fans.clear();
-}
-
-vector<Sensor> Cooling::visible(size_t step) const {
-    // Reserve space for both kinds. Keep the first temperature (CPU package
-    // or GPU) fixed when another slot can cycle through the remaining ones.
-    vector<Sensor> result;
-    auto take=[&](const vector<Sensor>& values,size_t slots){
-        if(!slots || values.empty())return;
-        const auto fixed=std::min(slots-1,values.size()-1);
-        for(size_t i=0;i<fixed;++i)result.push_back(values[i]);
-        result.push_back(values[fixed+step%(values.size()-fixed)]);
-    };
-    take(temps,fans.empty()?3:2);
-    take(fans,3-result.size());
-    return result;
-}
-
-
 namespace {
 template<class T> T function(HMODULE module,const char* name){
     auto address=GetProcAddress(module,name);

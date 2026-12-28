@@ -73,8 +73,15 @@ bool Vessel::emergencyService() const{
     if(prefix==970 || prefix==972 || prefix==974)return true; // AIS-SART, MOB and EPIRB
     if(call.empty())return false;
     wstring name=call;
+#ifdef _WIN32
     CharUpperBuffW(name.data(),DWORD(name.size()));
     for(auto& ch:name)if(!iswalpha(ch))ch=L' ';
+#else
+    for(auto& ch:name){
+        if(ch>=L'a' && ch<=L'z') ch=ch-L'a'+L'A';
+        else if(!(ch>=L'A' && ch<=L'Z')) ch=L' ';
+    }
+#endif
     name=L" "+name+L" ";
     for(auto word:{L" MARINE RESCUE ",L" SEA RESCUE ",L" RNLI ",L" USCG ",L" LIFEBOAT "})
         if(name.find(word)!=wstring::npos)return true;

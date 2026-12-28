@@ -70,13 +70,17 @@ string wikiData(const wstring& path,unsigned& retry);
 bool cruiseMmsi(unsigned id);
 wstring fromBytes(string_view s);
 wstring remaining(Tick t,Tick utc);
-double bearingTo(const Place& p,double lat,double lon);
+inline double bearingTo(const Place& p,double lat,double lon){
+    double a=p.lat*deg,b=lat*deg,d=(lon-p.lon)*deg;
+    return std::fmod(360+std::atan2(std::sin(d)*std::cos(b),std::cos(a)*std::sin(b)-
+           std::sin(a)*std::cos(b)*std::cos(d))/deg,360.);
+}
 std::pair<double,double> coordinatesAtOffset(const Place& origin,double east,double north);
 Place offsetPlace(const Place& origin,double east,double north);
 void relocateReport(const Place& from,const Place& to,double& miles,double& bearing);
 vector<string> columns(string_view s,char sep=',');
 string tile(char tag,const Place& p={},double range=470);
-const vector<vector<POINT>>& continents();
+const vector<vector<Point>>& continents();
 struct PassData {Series series;};
 void clocks(Series& cards,const Config& c,Tick utc);
 void ephemeris(Series& cards,const Place& p,Tick utc);

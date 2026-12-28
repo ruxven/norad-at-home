@@ -151,4 +151,4 @@ The live HUD and screensaver stagger animated accents across readings. Sweeps an
 
 Use UTF-8 JSON with `version` 1 and a unique display name up to 32 characters. The app inspects up to 128 JSON filenames on startup and accepts up to 32 external skins. Each file is limited to 64 KiB and 12 levels of nesting. Each block accepts up to 32 custom field entries. Each art array accepts up to 64 shapes with 48 vertices per shape. The loader skips invalid files, duplicate names and reparse points. Skins contain data only. Native code supplies the available layouts and plotting methods. The loader has no script, external image, arbitrary SVG or network support.
 
-For implementation details see the [loader](src/skins.inc), [grid](src/layout.cpp), [skin painter](src/evangelion-paint.inc) and [tests](tests/test.cpp).
+For implementation details see the [loader](src/skins.cpp), [grid](src/layout.cpp), [skin painter](src/evangelion-paint.inc) and [tests](tests/test.cpp).

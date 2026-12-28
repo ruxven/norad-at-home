@@ -1,3 +1,8 @@
+#include "instruments.hpp"
+#include <cwctype>
+
+namespace hud {
+
 // Shared by the live map, search and the individual geographic cards.
 // Roles are useful even on a quiet day. They are not evidence of an active call.
 namespace {
@@ -5,7 +10,11 @@ class SignalText {
     wstring text;
 public:
     explicit SignalText(wstring s):text(std::move(s)){
+#ifdef _WIN32
         CharUpperBuffW(text.data(),DWORD(text.size()));
+#else
+        for(auto& ch:text)ch=static_cast<wchar_t>(std::towupper(ch));
+#endif
         for(auto& ch:text)if(!iswalnum(ch))ch=L' ';
         auto end=std::unique(text.begin(),text.end(),[](wchar_t a,wchar_t b){return a==L' ' && b==L' ';});
         text.erase(end,text.end());
@@ -152,3 +161,5 @@ void Model::prepareCards(const Config& c){
     }
     filtered=std::move(cards);
 }
+
+} // namespace hud

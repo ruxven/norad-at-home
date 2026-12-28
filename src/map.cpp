@@ -420,13 +420,6 @@ void search::addPlaces(search::Atlas& out,const Place& origin,double cityMiles,b
     }
 }
 
-// The orbit feed gives slant range, not distance along the surface.
-// Resolve the line of sight into radial and horizontal components.
-double Satellite::groundMiles() const {
-    double angle=elevation*rad;
-    return earth*std::atan2(miles*std::cos(angle),earth+miles*std::sin(angle));
-}
-
 float AirField::sample(float east,float north) const {
     float x=std::clamp(east/spacing+cols/2,0.f,float(cols-1));
     float y=std::clamp(rows/2-north/spacing,0.f,float(rows-1));

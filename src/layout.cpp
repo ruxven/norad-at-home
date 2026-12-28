@@ -1,5 +1,4 @@
 #include "instruments.hpp"
-#include <shellscalingapi.h>
 #include <numeric>
 
 namespace hud {
@@ -891,34 +890,19 @@ void Grid::pack(const Model& m,const Config& c){
 Grid fitGrid(const Screen& screen,const Config& c){
     const auto& a=screen.work;
     int w=a.right-a.left,h=a.bottom-a.top;
-    int cell=std::min({MulDiv(320*c.scale,screen.dpi,9600),w,h});
+    // Same nearest-integer rounding as MulDiv for positive scale/DPI values.
+    int cell=std::min({int((320LL*c.scale*screen.dpi+4800)/9600),w,h});
     if(cell<=0)return {};
     Grid grid{cell,std::clamp(c.columns,1,std::min(maxGrid,w/cell)),
                    std::clamp(c.rows,1,maxGrid),c.corner};
     while(grid.rows>1 && grid.height()>h)--grid.rows;
     return grid;
 }
-RECT anchor(RECT work,int width,int height,int corner,int margin){
+Rect anchor(Rect work,int width,int height,int corner,int margin){
     int mx=std::clamp(margin,0,std::max(0,int(work.right-work.left-width)/2));
     int my=std::clamp(margin,0,std::max(0,int(work.bottom-work.top-height)/2));
     int x=(corner&1)?work.right-mx-width:work.left+mx;
     int y=(corner&2)?work.bottom-my-height:work.top+my;
     return {x,y,x+width,y+height};
-}
-static BOOL CALLBACK monitorCallback(HMONITOR m,HDC,LPRECT,LPARAM ptr){
-    MONITORINFOEXW info{};
-    info.cbSize=sizeof(info);
-    UINT x=96,y=96;
-    if(GetMonitorInfoW(m,&info)){
-        GetDpiForMonitor(m,MDT_EFFECTIVE_DPI,&x,&y);
-        reinterpret_cast<vector<Screen>*>(ptr)->push_back({info.szDevice,info.rcWork,x,(info.dwFlags&MONITORINFOF_PRIMARY)!=0});
-    }
-    return TRUE;
-}
-vector<Screen> screens(){
-    vector<Screen> list;
-    EnumDisplayMonitors(nullptr,nullptr,monitorCallback,reinterpret_cast<LPARAM>(&list));
-    std::stable_partition(list.begin(),list.end(),[](auto& m){return m.primary;});
-    return list;
 }
 }

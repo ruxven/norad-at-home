@@ -1,9 +1,15 @@
 #pragma once
-#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
+#endif
 #include <winsock2.h>
 #include <windows.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -18,10 +24,11 @@
 #include <string>
 #include <vector>
 
+#include "platform_types.hpp"
+
 namespace hud {
 using std::wstring;
 using std::vector;
-using Tick = ULONGLONG;
 
 template<typename... Args> wstring format(const wchar_t* pattern, Args... args) {
     wchar_t buf[256]{};
@@ -162,7 +169,7 @@ const wchar_t* readingName(Metric id);
 Channels defaultChannels();
 bool inMode(Mode mode,Metric id);
 constexpr unsigned defaults = (1u<<Count)-1;
-constexpr COLORREF orange = RGB(255,135,28);
+constexpr ColorRef orange = rgb(255,135,28);
 constexpr int scales[]{75,90,100,110,125,130,150,175,200};
 constexpr int defaultScale=125; // 400 logical pixels for the desktop widget.
 constexpr int defaultSaverScale=150; // 480 pixels for each screen saver panel.
@@ -200,7 +207,7 @@ struct SaverStyle {
     Text clock{L"seven-segment",1,0xf42922},utc{L"seven-segment",1,0xff342b},
          labels{L"Bahnschrift",1,0xff6f5f};
     uint32_t background=0;
-    COLORREF backdrop() const {return RGB(background>>16,background>>8,background);}
+    ColorRef backdrop() const {return static_cast<ColorRef>(rgb((background>>16)&255,(background>>8)&255,background&255));}
 };
 
 // Skin indices are local to this run. Only the stable filename is persisted.
@@ -241,7 +248,7 @@ struct Skin {
     bool tacticalMap=false,terminal=false,aero=false,amp=false,scope=false,quasar=false;
     SaverStyle screensaver;
     wstring key=L"default",name=L"Default";
-    COLORREF colors[InkCount]={orange,RGB(255,231,164),RGB(110,242,186),RGB(181,220,255),RGB(23,9,2)};
+    ColorRef colors[InkCount]={orange,rgb(255,231,164),rgb(110,242,186),rgb(181,220,255),rgb(23,9,2)};
     wstring fonts[FaceCount]={L"Arial Narrow",L"Impact",L"Bahnschrift",L"Consolas",L"Times New Roman"};
     vector<Mark> art[LayerCount];
     Field title{8,14,100,16,Title,Primary,0},number{8,83,120,82,Display,Paper,1},
@@ -250,6 +257,7 @@ struct Skin {
 };
 const vector<Skin>& skins();
 bool parseSkin(const std::string& json,Skin& skin);
+size_t legacySkin(const wstring& key);
 
 // Compact panels keep their original limit. Only the full map is adjustable.
 constexpr size_t mapHighlightLimit=8, mapFeedLimit=64;
@@ -286,7 +294,7 @@ struct MapArea {
     }
     // Vary ties between sessions, never between frames.
     static unsigned shuffle(unsigned x){
-        x^=GetCurrentProcessId();x^=x>>16;x*=0x7feb352du;
+        x^=processSeed();x^=x>>16;x*=0x7feb352du;
         x^=x>>15;x*=0x846ca68bu;return x^(x>>16);
     }
     // Input is in priority order. One per occupied cell before seconds,
@@ -313,8 +321,8 @@ struct DisplayOptions {
         return list[skin<list.size()?skin:Skin::Default];
     }
     const SaverStyle& saverStyle() const {return selectedSkin().screensaver;}
-    COLORREF skinPrimary() const {return selectedSkin().colors[Skin::Primary];}
-    COLORREF color=orange;
+    ColorRef skinPrimary() const {return selectedSkin().colors[Skin::Primary];}
+    ColorRef color=orange;
     int brightness=100,scale=defaultScale,switchSeconds=defaultSwitchSeconds;
     bool shuffle=false,animate=true,fullMap=false;
     wstring monitor;
@@ -353,7 +361,7 @@ struct Config : DisplayOptions {
     void selectMode(Mode next);
     void limitToCategory();
     bool tones=false,priority=true,useUtc=false,alertsOnly=false;
-    SYSTEMTIME displayTime(Tick utc) const;
+    CalendarTime displayTime(Tick utc) const;
     wstring timeLabel(Tick utc,bool date=false) const;
     const wchar_t* zoneLabel() const {return useUtc?L"UTC":tr(L"LOCAL");}
     unsigned radioModes=15,radioBands=7;
@@ -407,7 +415,8 @@ bool loadConfig(const wstring& path, Config& c);
 bool saveConfig(const wstring& path, const Config& c);
 
 struct ForecastDay {
-    SYSTEMTIME date{}; // Calendar date at the selected city, independent of the PC time zone.
+    // Calendar date at the selected city, independent of the PC time zone.
+    CalendarTime date{};
     double low=0,high=0;
     int code=-1,rain=-1;
 };
@@ -500,7 +509,7 @@ struct FlightGrid {
     Tick refreshAt=0,blockedUntil=0,rotateAt=0;
     size_t index=0;
     vector<size_t> upcoming;
-    std::minstd_rand rng{static_cast<unsigned>(GetTickCount64())};
+    std::minstd_rand rng{static_cast<unsigned>(defaultNowMs())};
     bool matches(const Place& p)const{return center.lat==p.lat && center.lon==p.lon;}
     void select(const Place& p,bool government=false);
     bool due(Tick now,bool visible,bool featured=false) const;
@@ -740,7 +749,11 @@ constexpr bool newsReading(Metric id){return (id>=WorldNews && id<=CyberNews) ||
 constexpr bool areaNews(Metric id){return id==LocalNews || id==GoogleNews;}
 struct ReportLink {wstring title,url;};
 bool reportUrl(const wstring& url);
+#ifdef _WIN32
 void openReport(HWND owner,const wstring& url);
+#else
+void openReport(void* owner,const wstring& url);
+#endif
 struct Contact {
     wstring name,subtitle;
     vector<FieldValue> fields;
@@ -847,7 +860,7 @@ struct Instrument {
     bool showZone=false;
     vector<double> trace,second;
     vector<vector<uint32_t>> frames;
-    vector<vector<POINT>> paths;
+    vector<vector<Point>> paths;
     vector<Tick> times;
     double phase=0,angle=0,range=0;
     Tick stamp=0,deadline=0,alertUntil=0;
@@ -858,7 +871,9 @@ struct Instrument {
     bool caution(Tick utc) const {
         return warning || (!points.empty() && links.empty() && points[pick(utc)].cautionUntil>utc);
     }
-    void add(wstring key,wstring value,wstring unit=L"");
+    void add(wstring key,wstring value,wstring unit=L""){
+        if(!value.empty() && fields.size()<4)fields.push_back({std::move(key),std::move(value),std::move(unit)});
+    }
     void nearby(const Place& p,Contact entry,size_t limit=10,double range=100,MapArea capacity=0);
     size_t highlightCount() const {
         return kind==Map || kind==World?std::min(points.size(),mapHighlightLimit):points.size();
@@ -888,7 +903,7 @@ struct Sampler {
 };
 void applyWeather(Sample& out,const WeatherData& data,const Config& c,Tick utc);
 
-struct Screen {wstring id; RECT work; UINT dpi; bool primary;};
+struct Screen {wstring id; Rect work; unsigned dpi = 96; bool primary = false;};
 struct Model;
 struct Grid {
     int cell=0,columns=1,rows=1,corner=0;
@@ -951,11 +966,15 @@ struct Grid {
         if(rows==1 && stacks.strips)for(int col=1;col<columns;++col)bottom=std::max(bottom,columnEnd(col));
         return bottom;
     }
+#ifdef _WIN32
     int px(int logical) const {return MulDiv(logical,cell,320);}
+#else
+    int px(int logical) const {return int(std::lround(double(logical)*cell/320.0));}
+#endif
     int visibleHeight() const {return px(contentBottom());}
     int height() const {return px(dashboard()?dashboardHeight:rows==1?275:8+176*rows+50*lanes());}
     int capacity() const {return columns*rows;}
-    POINT origin(int index) const {
+    Point origin(int index) const {
         int x=index%columns,y=index/columns;
         if(corner&1)x=columns-1-x;
         int top=bodyTop((corner&2)?bodyRows()-1-y:y,x);
@@ -1006,7 +1025,7 @@ struct Layout : Panel {
     bool overflow=false;
     unsigned overflowStep=0;
     // A stable order lets the prefetch pass predict the next replacement.
-    unsigned rotationSeed=static_cast<unsigned>(GetTickCount64());
+    unsigned rotationSeed=static_cast<unsigned>(defaultNowMs());
     void mixWaiting(vector<Panel>& bars,size_t visible)const;
     Metric nextBar=Count;
     Tick stripAt=0,stackAt=0,sideAt=0,quietUntil=0;
@@ -1018,7 +1037,7 @@ struct Layout : Panel {
     int intervalSeconds=0;
     Tick delay(int seconds) const {return Tick(seconds)*1000*intervalSeconds/originalSwitchSeconds;}
     int lastMove=-1;
-    std::mt19937 rng{static_cast<unsigned>(GetTickCount64())};
+    std::mt19937 rng{std::random_device{}()};
     int random(int n) {return std::uniform_int_distribution<int>(0,n-1)(rng);}
     Metric choose(const vector<Metric>& pool,Metric old);
     void settle(Tick now);
@@ -1074,7 +1093,7 @@ struct Model {
     void showMarine(Tick now);
     void showSatellites(Tick now);
     void shuffleOnce(const Config& c);
-    void arrange(const Config& c,Tick now=GetTickCount64());
+    void arrange(const Config& c,Tick now=defaultNowMs());
     void details(Panel& panel,const Config& c) const;
     bool spanPlot(const Panel& panel,const Config& c) const;
     void readingDetails(Panel& panel,const Config& c,Tick now) const;
@@ -1127,7 +1146,7 @@ struct MotionLayer {
     void clear(){candidates=0;tracks.clear();}
     // Restore in reverse order so overlapping accents cannot leave trails or
     // contaminate a subsequent frame comparison, row slide or crossfade.
-    vector<RECT> regions;
+    vector<Rect> regions;
     vector<uint32_t> saved;
     void paint(uint32_t* pixels,int width,int height,Tick now,int wallBrightness=-1);
     void restore(uint32_t* pixels,int width);
@@ -1135,21 +1154,23 @@ struct MotionLayer {
 // A snapshot of the report actually drawn. The feed may advance while a
 // user is hovering or holding down the mouse button.
 struct ReadingLink {
-    RECT bounds{};
+    Rect bounds{};
     ReportLink source;
-    RECT footer() const;
-    void drawFooter(HDC dc,RECT area,bool hot) const;
+    Rect footer() const;
+#ifdef _WIN32
+    void drawFooter(HDC dc,Rect area,bool hot) const;
+#endif
 };
 struct FullMapView;
 struct Surface {
     bool collectLinks=false;
     vector<ReadingLink> readingLinks;
-    const ReadingLink* linkAt(POINT point) const;
+    const ReadingLink* linkAt(Point point) const;
     MotionLayer motion;
     MapLayer airMap,satMap,seaMap;
     std::map<Metric,MapLayer> regionalMaps;
     std::shared_ptr<FullMapView> orbitalPanel;
-    struct Part { unsigned delayMs; RECT area; bool moving=false; };
+    struct Part { unsigned delayMs; Rect area; bool moving=false; };
     // Keep lightweight identities, independent of live values and artwork.
     struct Slot {
         int kind=-1;
@@ -1163,7 +1184,7 @@ struct Surface {
     };
     vector<Slot> instruments,bands;
     struct Marquee {
-        RECT area;
+        Rect area;
         int stride;
         vector<uint32_t> ink;
     };
@@ -1173,9 +1194,11 @@ struct Surface {
     Grid grid;
     size_t pixelCount() const {return size_t(grid.width())*grid.height();}
     int size=0; // Physical pixels per cell.
+#ifdef _WIN32
     HDC dc=nullptr;
     HBITMAP bitmap=nullptr;
     HGDIOBJ old=nullptr;
+#endif
     uint32_t* pixels=nullptr;
     vector<unsigned> blur;
     Surface()=default;
@@ -1190,11 +1213,13 @@ struct Surface {
     void reveal(const Part& part,const vector<uint32_t>& frame);
     void scrollRows(const Layout& layout,const vector<uint32_t>& before,const vector<uint32_t>& after,double progress);
 };
-RECT anchor(RECT work,int width,int height,int corner,int margin);
-inline RECT anchor(RECT work,int size,int corner,int margin){return anchor(work,size,size,corner,margin);}
+Rect anchor(Rect work,int width,int height,int corner,int margin);
+inline Rect anchor(Rect work,int size,int corner,int margin){return anchor(work,size,size,corner,margin);}
 vector<Screen> screens();
 
+#ifdef _WIN32
 constexpr UINT changedMsg=WM_APP+20, searchMsg=WM_APP+21, previewMsg=WM_APP+24, shuffleMsg=WM_APP+25, testSaverMsg=WM_APP+26;
+#endif
 struct PlaceSearch {
     wstring query,notice;
     vector<Place> results;
@@ -1207,6 +1232,8 @@ struct StartupShortcut {
     bool enabled() const;
     bool setEnabled(bool enable) const;
 };
+struct Settings;
+#ifdef _WIN32
 struct Settings {
     HWND owner=nullptr, window=nullptr;
     Config* cfg=nullptr;
@@ -1248,4 +1275,5 @@ struct Settings {
     void updateStatus(wstring text);
     void found(Report result);
 };
+#endif
 } // namespace hud

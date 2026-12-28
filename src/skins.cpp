@@ -1,5 +1,54 @@
-// Included in data.cpp to share the settings reader's UTF-8 and JSON helpers.
-// Parse once at startup. No file or JSON operations on the drawing path.
+#include "instruments.hpp"
+#include "json_util.hpp"
+#include "platform/strings.hpp"
+#include <picojson.h>
+#include <cwctype>
+
+#ifndef _WIN32
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
+
+namespace hud {
+using std::string;
+using Json=picojson::value;
+
+namespace {
+wstring wide(const string& s){return json::wide(s);}
+double num(const Json& obj,const char* key,double fallback){return json::num(obj,key,fallback);}
+wstring str(const Json& obj,const char* key){return json::str(obj,key);}
+
+bool iequals(const wstring& a,const wstring& b){
+#ifdef _WIN32
+    return _wcsicmp(a.c_str(),b.c_str())==0;
+#else
+    if(a.size()!=b.size())return false;
+    for(size_t i=0;i<a.size();++i)if(std::towlower(a[i])!=std::towlower(b[i]))return false;
+    return true;
+#endif
+}
+
+string builtinSkinPath(const char* file){
+#ifdef NORAD_SKINS_DIR
+    return string(NORAD_SKINS_DIR)+"/"+file;
+#else
+    return string("Skins/")+file;
+#endif
+}
+
+string utf8Path(const wstring& p){return json::utf8(p);}
+
+bool readSmallFile(const string& path,size_t cap,string& out){
+    FILE* f=fopen(path.c_str(),"rb");
+    if(!f)return false;
+    out.resize(cap);
+    size_t n=fread(out.data(),1,cap,f);
+    fclose(f);
+    out.resize(n);
+    return true;
+}
+} // namespace
+
 bool parseSkin(const string& json,Skin& result){
     using namespace picojson;
     if(json.empty() || json.size()>65536)return false;
@@ -75,7 +124,7 @@ bool parseSkin(const string& json,Skin& result){
         if(!obj.is<object>() || !readColor(obj,"color",text.color))return false;
         if(obj.contains("font")){
             text.font=str(obj,"font");
-            if(text.font.empty() || text.font.size()>=LF_FACESIZE ||
+            if(text.font.empty() || text.font.size()>=32 ||
                std::any_of(text.font.begin(),text.font.end(),[](wchar_t ch){return ch<32;}))return false;
         }
         if(obj.contains("size")){
@@ -95,12 +144,12 @@ bool parseSkin(const string& json,Skin& result){
     for(int i=0;i<Skin::InkCount;i++)if(palette.contains(inks[i])){
         uint32_t rgb;
         if(!readColor(palette,inks[i],rgb))return false;
-        s.colors[i]=RGB(rgb>>16,rgb>>8,rgb);
+        s.colors[i]=::hud::rgb((rgb>>16)&255,(rgb>>8)&255,rgb&255);
     }
     const auto& fonts=root.get("fonts");
     for(int i=0;i<Skin::FaceCount;i++)if(fonts.contains(faces[i])){
         auto face=str(fonts,faces[i]);
-        if(face.empty()||face.size()>=LF_FACESIZE)return false;
+        if(face.empty()||face.size()>=32)return false;
         s.fonts[i]=face;
     }
     auto numeric=[](const Json& obj,std::initializer_list<const char*> keys){
@@ -199,34 +248,75 @@ bool parseSkin(const string& json,Skin& result){
 }
 
 // Map previous filenames in settings and extracted ZIPs to one picker entry.
-static size_t legacySkin(const wstring& key){
-    if(!_wcsicmp(key.c_str(),L"Tektronix.json"))return Skin::Techtronic;
-    if(!_wcsicmp(key.c_str(),L"Scope.json"))return Skin::Jet;
+size_t legacySkin(const wstring& key){
+    if(iequals(key,L"Tektronix.json"))return Skin::Techtronic;
+    if(iequals(key,L"Scope.json"))return Skin::Jet;
     return Skin::Default;
 }
+
 const vector<Skin>& skins(){
     static const auto list=[](){
         vector<Skin> items(1);
-        auto builtin=[&](int id,const wchar_t* name,const wchar_t* key){
+        auto builtin=[&](int id,const wchar_t* name,const wchar_t* key,const char* file){
+            (void)id;
             Skin item;
+#ifdef _WIN32
             if(auto res=FindResourceW(nullptr,MAKEINTRESOURCEW(id),RT_RCDATA)){
                 auto data=static_cast<const char*>(LockResource(LoadResource(nullptr,res)));
                 if(data)parseSkin(string(data,SizeofResource(nullptr,res)),item);
             }
+#else
+            string bytes;
+            if(readSmallFile(builtinSkinPath(file),65536,bytes))parseSkin(bytes,item);
+#endif
             item.name=name;item.key=key;
             items.push_back(std::move(item));
         };
-        builtin(8,L"Evangelion",L"evangelion");
+        builtin(8,L"Evangelion",L"evangelion","Evangelion.json");
         // Keep the filenames as keys so existing portable settings still match.
-        builtin(10,L"Polar",L"Polar.json");
-        builtin(11,L"Techtronic",L"Techtronic.json");
-        builtin(12,L"Frutiger Aero",L"Frutiger Aero.json");
-        builtin(13,L"Amp",L"Amp.json");
-        builtin(14,L"Jet",L"Jet.json");
-        builtin(23,L"Quasar",L"Quasar.json");
+        builtin(10,L"Polar",L"Polar.json","Polar.json");
+        builtin(11,L"Techtronic",L"Techtronic.json","Techtronic.json");
+        builtin(12,L"Frutiger Aero",L"Frutiger Aero.json","Frutiger Aero.json");
+        builtin(13,L"Amp",L"Amp.json","Amp.json");
+        builtin(14,L"Jet",L"Jet.json","Jet.json");
+        builtin(23,L"Quasar",L"Quasar.json","Quasar.json");
         const size_t included=items.size();
+
+        auto merge=[&](wstring name,const string& bytes,vector<bool>& overridden){
+            Skin custom;
+            if(!parseSkin(bytes,custom))return;
+            size_t legacy=legacySkin(name);
+            if(legacy && legacySkin(custom.name+L".json")==legacy){
+                // Prefer a valid current file regardless of enumeration order.
+                if(overridden[legacy])return;
+                custom.name=items[legacy].name;
+                name=items[legacy].key;
+            }
+            // A matching filename and display name override an embedded skin.
+            auto original=std::find_if(items.begin(),items.begin()+included,[&](const Skin& s){
+                return iequals(s.name,custom.name) &&
+                       iequals(s.name+L".json",name);
+            });
+            if(original!=items.begin()+included){
+                overridden[original-items.begin()]=true;
+                if(original==items.begin()){
+                    // Default retains the native desktop renderer.
+                    original->colors[Skin::Primary]=custom.colors[Skin::Primary];
+                    original->screensaver=std::move(custom.screensaver);
+                }else{
+                    custom.key=original->key;*original=std::move(custom);
+                }
+                return;
+            }
+            if(items.size()>=included+32)return;
+            if(std::any_of(items.begin(),items.end(),[&](const Skin& s){return iequals(s.name,custom.name);}))return;
+            custom.key=name;
+            items.push_back(std::move(custom));
+        };
+
         const auto path=settingsPath(false);
         const auto folder=path.substr(0,path.find_last_of(L"\\/")+1)+L"Skins";
+#ifdef _WIN32
         auto attrs=GetFileAttributesW(folder.c_str());
         if(attrs==INVALID_FILE_ATTRIBUTES || !(attrs&FILE_ATTRIBUTE_DIRECTORY) || (attrs&FILE_ATTRIBUTE_REPARSE_POINT))return items;
         WIN32_FIND_DATAW file{};
@@ -243,38 +333,40 @@ const vector<Skin>& skins(){
             if(!f)continue;
             string bytes(file.nFileSizeLow,'\0');
             size_t n=fread(bytes.data(),1,bytes.size(),f);fclose(f);
-            Skin custom;
-            if(n!=bytes.size() || !parseSkin(bytes,custom))continue;
-            size_t legacy=legacySkin(name);
-            if(legacy && legacySkin(custom.name+L".json")==legacy){
-                // Prefer a valid current file regardless of enumeration order.
-                if(overridden[legacy])continue;
-                custom.name=items[legacy].name;
-                name=items[legacy].key;
-            }
-            // A matching filename and display name override an embedded skin.
-            auto original=std::find_if(items.begin(),items.begin()+included,[&](const Skin& s){
-                return !_wcsicmp(s.name.c_str(),custom.name.c_str()) &&
-                       !_wcsicmp((s.name+L".json").c_str(),name.c_str());
-            });
-            if(original!=items.begin()+included){
-                overridden[original-items.begin()]=true;
-                if(original==items.begin()){
-                    // Default retains the native desktop renderer.
-                    original->colors[Skin::Primary]=custom.colors[Skin::Primary];
-                    original->screensaver=std::move(custom.screensaver);
-                }else{
-                    custom.key=original->key;*original=std::move(custom);
-                }
-                continue;
-            }
-            if(items.size()>=included+32)continue;
-            if(std::any_of(items.begin(),items.end(),[&](const Skin& s){return !_wcsicmp(s.name.c_str(),custom.name.c_str());}))continue;
-            custom.key=name;
-            items.push_back(std::move(custom));
+            if(n!=bytes.size())continue;
+            merge(name,bytes,overridden);
         }while(FindNextFileW(search,&file));
         FindClose(search);
         return items;
+#else
+        const string dirPath=utf8Path(folder);
+        DIR* dir=opendir(dirPath.c_str());
+        if(!dir)return items;
+        int inspected=0;
+        vector<bool> overridden(included);
+        while(auto* entry=readdir(dir)){
+            string rawName=entry->d_name;
+            if(rawName.size()<5 || !iequals(wideFromUtf8(rawName.substr(rawName.size()-5)),L".json"))continue;
+            if(++inspected>128)break;
+            wstring name=wideFromUtf8(rawName);
+            if(name.empty() || name.size()>110)continue;
+            const string fullPath=dirPath+"/"+rawName;
+            struct stat st{};
+            if(lstat(fullPath.c_str(),&st)!=0 || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode) ||
+               st.st_size<0 || st.st_size>65536)continue;
+            string bytes(size_t(st.st_size),'\0');
+            FILE* f=fopen(fullPath.c_str(),"rb");
+            if(!f)continue;
+            size_t n=fread(bytes.data(),1,bytes.size(),f);
+            fclose(f);
+            if(n!=bytes.size())continue;
+            merge(name,bytes,overridden);
+        }
+        closedir(dir);
+        return items;
+#endif
     }();
     return list;
 }
+
+} // namespace hud

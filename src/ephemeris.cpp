@@ -1,13 +1,18 @@
 #include "instruments.hpp"
+#include "platform/time.hpp"
 #include <astronomy/astronomy.h>
 
 namespace hud {
 namespace {
 constexpr double epoch=11644473600.+946728000.;
-SYSTEMTIME calendar(Tick seconds){
+CalendarTime calendar(Tick seconds){
+#ifdef _WIN32
     auto n=seconds*10000000;
     FILETIME ft{DWORD(n),DWORD(n>>32)};
     SYSTEMTIME st{};FileTimeToSystemTime(&ft,&st);return st;
+#else
+    return calendarFromFileTimeSeconds(seconds);
+#endif
 }
 wstring hhmm(double hours){
     int n=(int(std::round(hours*3600))%86400+86400)%86400;
@@ -47,6 +52,7 @@ double magnetic(double lat,double lon,double year){
     double delta=phi+theta-90*deg;
     return atan2(east,north*cos(delta)+down*sin(delta))/deg;
 }
+#ifdef _WIN32
 struct Zone {wstring city;DYNAMIC_TIME_ZONE_INFORMATION info;};
 vector<Zone> zones(){
     struct City {const wchar_t* zone;const wchar_t* city;};
@@ -61,6 +67,23 @@ vector<Zone> zones(){
         for(auto& city:choices)if(!wcscmp(city.zone,info.TimeZoneKeyName))result.push_back({city.city,info});
     return result;
 }
+bool zoneLocal(const Zone& zone,const CalendarTime& utc,CalendarTime& local){
+    return SystemTimeToTzSpecificLocalTimeEx(&zone.info,&utc,&local)!=FALSE;
+}
+#else
+// Standard-time offsets until M4's platform timezone service lands on Linux.
+struct Zone {wstring city;int offsetSeconds;};
+vector<Zone> zones(){
+    return {{L"Tokyo",9*3600},{L"London",0},{L"New York",-5*3600},{L"Los Angeles",-8*3600},
+        {L"Berlin",3600},{L"Sydney",10*3600},{L"Singapore",8*3600},{L"Mumbai",5*3600+1800},
+        {L"São Paulo",-3*3600},{L"Cape Town",2*3600}};
+}
+bool zoneLocal(const Zone& zone,const CalendarTime& utc,CalendarTime& local){
+    auto base=calendarToFileTimeSeconds(utc);
+    local=calendarFromFileTimeSeconds(static_cast<std::uint64_t>(static_cast<std::int64_t>(base)+zone.offsetSeconds));
+    return true;
+}
+#endif
 }
 namespace {
     struct SkyStar {int ra,dec,mag;const wchar_t* name;};
@@ -232,8 +255,8 @@ void clocks(Series& all,const Config& c,Tick utc){
     auto& world=all[WorldTime];world.kind=Instrument::Table;world.caption=c.zoneLabel();world.legend=time;
     static auto list=zones();
     for(auto& zone:list){
-        SYSTEMTIME local{};
-        if(!SystemTimeToTzSpecificLocalTimeEx(&zone.info,&d,&local))continue;
+        CalendarTime local{};
+        if(!zoneLocal(zone,d,local))continue;
         Contact row;row.name=zone.city;row.subtitle=format(L"%02d:%02d:%02d",local.wHour,local.wMinute,local.wSecond);
         row.fields={{L"DATE",format(L"%02d/%02d",local.wMonth,local.wDay),L""},{c.zoneLabel(),time,L""}};
         world.points.push_back(row);
