@@ -130,3 +130,90 @@ Validation run with:
   dependency; no Fedora MinGW Qt DBus package is required.
 - Full Qt rendering, map window, settings dialog and screensaver parity remain
   M5.
+
+## Retrospective for later milestones
+
+These are the concrete pitfalls that cost time in M4 and the checks to run next
+time.
+
+### Binary and text formats
+
+- Bundled station tiles are not a bare XPRESS-Huffman stream. Each tile has a
+  28-byte wrapper (`p[4] == 24`, `p[7] == 4`, compressed size at `p + 24`)
+  followed by 64 KiB chunk headers and then the 256-byte canonical table. Decode
+  the wrapper before the table; a decompressor that works on standalone blocks
+  will fail without that step.
+- Deflate block headers are 1-bit `BFINAL` plus 2-bit `BTYPE`, and zlib input
+  starts with a 2-byte header that must be skipped. Test the decoder against a
+  known PNG fixture as well as live radar and terrain tiles.
+- XML numeric character references include forms such as `&#x1F;`. Strip
+  `#x`/`#X` before calling `stoul`; test decimal, hex, and named entities.
+- `fromBytes` truncates long strings around 320 bytes. Headlines that need full
+  text must use the UTF-8 decode helper instead of the truncated preview.
+
+### Neutral source and Windows build guards
+
+- `norad_core_no_win32_headers` rejects direct Win32 header includes even inside
+  `#ifdef _WIN32`. Do not add `#include <mmsystem.h>` to a neutral source;
+  `instruments.cpp` declares `PlaySoundW` directly for the legacy Windows path.
+  Use the platform headers under `src/platform/` for types and helpers.
+- `norad_core_neutral` on Windows explicitly adds Win32 provider objects such as
+  `metrics.cpp`, which also includes `readings.inc`. Keep definitions unique:
+  `parseAddress` is supplied by `metrics.cpp` on Windows, so the portable copy in
+  `data_common.cpp` is Linux-only. Linux-only `PublicAddress` methods live in
+  `system_posix.cpp` and must not be duplicated on Windows.
+- The neutral Windows target still compiles against `hud.hpp` with `_WIN32`
+  defined. Gate the full Win32 `Settings` struct with
+  `defined(_WIN32) && !defined(NORAD_NEUTRAL_HTTP)`; otherwise
+  `Settings::updateReports` calls `Settings::sync()` from the legacy UI that is
+  not linked into the Qt target. Make `NORAD_NEUTRAL_HTTP` public on
+  `norad_core_neutral` so consumers see the same definitions.
+- Fedora 41 MinGW Qt 6 is packaged as `mingw64-qt6-qtbase`, not
+  `mingw64-qt6-qtbase-devel`. A read-only source mount also makes the
+  `copy_outputs.cmake` dist copy warn; that warning is harmless and should not
+  fail validation.
+
+### Linux provider parsing
+
+- `/proc/net/route` fields are hexadecimal. The default route has destination
+  `00000000` and flags `0001`; the default interface name is a separate field
+  from the metric. Check the parser output against `ip route` rather than
+  assuming the first line is the default route.
+- `/proc/diskstats` needs two samples before producing rates. Report read and
+  write separately, and make the headline read plus write explicit instead of
+  duplicating one direction.
+- A missing sysfs/proc field is different from a measured zero. Publish an
+  explicit `N/A` or unavailable state when a capability is absent, while keeping
+  real zeroes (idle CPU, zero fan RPM, zero disk activity) as numbers.
+
+### Feeds and live probes
+
+- `OrbitCatalog` writes both `<profile>.satellites.csv` and
+  `<profile>.satellites.csv.retry`. Deleting only the CSV leaves a persisted
+  backoff in place, which makes a later probe look broken. Remove both sidecars
+  for a cold live test.
+- CelesTrak rate-limits repeat downloads with HTTP 403 and the existing backoff
+  is supposed to persist across restarts. Treat that as a normal fetch failure
+  in live checks and verify catalog parsing with the fake HTTP fixture.
+- RainViewer availability varies on this host. Verify radar frame parsing with a
+  fake HTTP response containing a real PNG frame, and treat the live frame list
+  as a smoke test rather than the only proof.
+- Keep legacy cache names (`<profile>.weather.json`, `<profile>.satellites.csv`)
+  beside the profile. XDG directories are the default location, not a reason to
+  rename profile-adjacent caches; `restorePreferences(portable, local)` must keep
+  portable config priority.
+
+### Tests and validation
+
+- Qt tests share a process-wide `HttpClient`. In the weather test, disable all
+  other readings before enabling `Weather` and `Weekly`; otherwise newly wired
+  feeds consume the fake client's responses and the test becomes order-dependent.
+- Run both GCC and Clang `ctest` after every provider edit. Clang catches
+  unused private fields and sign comparisons that GCC `-Wall -Wextra` may not;
+  fix those before the cross-build pass.
+- Re-run the legacy MinGW container validation after touching shared headers or
+  `data_common.cpp`. The Windows neutral link is the first place duplicate
+  definitions and missing legacy symbols show up.
+- Before committing, run `git diff --check`, both Linux builds/tests, the legacy
+  MinGW validation, and the Fedora MinGW Qt cross-build with
+  `NORAD_BUILD_WIN32_SHELL` both on and off.
