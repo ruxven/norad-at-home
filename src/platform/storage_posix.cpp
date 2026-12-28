@@ -1,6 +1,7 @@
 #ifndef _WIN32
 #include "../instruments.hpp"
 #include "../json_util.hpp"
+#include "platform.hpp"
 #include <cstdlib>
 #include <filesystem>
 #include <unistd.h>
@@ -10,14 +11,8 @@ using Json = json::Json;
 
 wstring settingsPath(bool fallback) {
     if (fallback) {
-        const char* xdg = std::getenv("XDG_CONFIG_HOME");
-        string base = (xdg && *xdg) ? xdg : "";
-        if (base.empty()) {
-            const char* home = std::getenv("HOME");
-            if (home && *home) base = string(home) + "/.config";
-        }
-        if (base.empty()) return {};
-        return wideFromUtf8(base + "/norad-at-home/norad-at-home.json");
+        const auto dir = paths()->configDir();
+        return dir.empty() ? wstring{} : dir + L"/norad-at-home.json";
     }
     char exe[32768]{};
     ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);

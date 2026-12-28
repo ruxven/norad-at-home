@@ -35,6 +35,7 @@ set(NORAD_CORE_SOURCES_NEUTRAL
   src/config.cpp
   src/config-model.cpp
   src/cruises.cpp
+  src/data_common.cpp
   src/ephemeris.cpp
   src/juno.cpp
   src/language.cpp
@@ -45,6 +46,7 @@ set(NORAD_CORE_SOURCES_NEUTRAL
   src/parsers.cpp
   src/sensor-model.cpp
   src/platform/http_client.cpp
+  src/platform/paths_posix.cpp
   src/platform/screens_posix.cpp
   src/platform/storage_posix.cpp
   src/satellites.cpp
@@ -54,6 +56,7 @@ set(NORAD_CORE_SOURCES_NEUTRAL
 # Win32/UI/network/system-coupled or still Win32-API-dependent sources.
 set(NORAD_CORE_SOURCES_WIN32
   src/instruments.cpp
+  src/platform/paths_win32.cpp
   src/platform/screens_win32.cpp
   src/platform/storage_win32.cpp
   src/restrictions.cpp
@@ -150,11 +153,10 @@ if(WIN32)
   # M2: the Qt shell only needs the platform-neutral core plus file storage.
   # Keeping a dedicated target avoids pulling GDI+/Win32 UI objects from the
   # full legacy norad_core archive into norad-at-home-qt.exe.
-  add_library(norad_core_neutral STATIC ${NORAD_CORE_SOURCES_NEUTRAL} src/platform/storage_win32.cpp)
+  add_library(norad_core_neutral STATIC ${NORAD_CORE_SOURCES_NEUTRAL} src/platform/storage_win32.cpp src/platform/paths_win32.cpp)
   target_compile_definitions(norad_core_neutral PUBLIC UNICODE _UNICODE)
-  # Neutral core still supplies the feed symbols referenced by cruises.cpp;
-  # the Qt HTTP backend arrives in M4a, so use the injectable empty fallback.
-  target_compile_definitions(norad_core_neutral PRIVATE NORAD_QT_HTTP_FALLBACK)
+  # The Qt QtHttpClient backend supplies the neutral network transport.
+  target_compile_definitions(norad_core_neutral PRIVATE NORAD_NEUTRAL_HTTP)
   target_link_libraries(norad_core_neutral PUBLIC norad_astronomy ${NORAD_WIN_LIBS})
   target_include_directories(norad_core_neutral PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -170,7 +172,7 @@ endif()
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   set_source_files_properties(
     src/data.cpp src/feeds.cpp src/telemetry.cpp src/energy.cpp src/restrictions.cpp src/updater.cpp
-    src/config.cpp src/skins.cpp src/parsers.cpp src/platform/storage_posix.cpp src/platform/storage_win32.cpp
+    src/config.cpp src/skins.cpp src/parsers.cpp src/data_common.cpp src/platform/storage_posix.cpp src/platform/storage_win32.cpp
     PROPERTIES COMPILE_OPTIONS "-Wno-maybe-uninitialized"
   )
 endif()
@@ -277,6 +279,8 @@ if(NORAD_BUILD_QT)
     set(NORAD_QT_SHELL_LIB_SOURCES
       src/qt/overlay_widget.cpp
       src/qt/placeholder_windows.cpp
+      src/qt/qt_http_client.cpp
+      src/qt/qt_paths.cpp
       src/qt/shell_controller.cpp
     )
     set(_norad_qt_shell_abs "")

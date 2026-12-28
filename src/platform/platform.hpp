@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -13,6 +14,8 @@ struct HttpResponse {
     std::string body;
     std::wstring contentType;
     std::wstring error;
+    // Delay requested by Retry-After on 429/503 responses, in seconds.
+    unsigned retryAfterSeconds = 0;
     bool ok() const { return status >= 200 && status < 300 && error.empty(); }
 };
 
@@ -22,9 +25,12 @@ struct HttpRequest {
     std::wstring userAgent;
     std::vector<std::pair<std::wstring, std::wstring>> headers;
     std::string body;
+    // Inactivity timeout for the transfer (not a wall-clock cap).
     uint32_t timeoutMs = 15000;
     // WinHTTP fetches in this app explicitly set REDIRECT_POLICY_NEVER.
     bool followRedirects = false;
+    // Stop/abort when the response body would exceed this size (0 = unlimited).
+    size_t maxBytes = 0;
 };
 
 class HttpClient {
@@ -69,6 +75,17 @@ public:
     virtual std::wstring dataDir() const = 0;
     virtual std::wstring cacheDir() const = 0;
 };
+
+// Process-wide path provider. M1/M2's platform storage uses the default POSIX
+// XDG / Win32 known-folder paths; the Qt shell installs a QStandardPaths-backed
+// provider in M4a. Non-owning pointer; caller keeps it alive.
+namespace detail { inline std::atomic<const Paths*> g_paths{nullptr}; }
+void setPaths(const Paths* paths);
+const Paths* paths();
+
+// Legacy Windows/old profile location that predates QStandardPaths/XDG
+// subdirectories. Empty when it is identical to settingsPath(true).
+std::wstring legacySettingsPath();
 
 struct SystemSample {
     std::optional<double> cpuPercent;

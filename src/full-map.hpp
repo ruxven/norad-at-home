@@ -242,7 +242,7 @@ struct FullMapView {
     Tick nextCue=0,nextNews=0;
     bool animatingCard=false;
     double cueRadius=0;
-    std::minstd_rand cueRandom{unsigned(GetTickCount64())};
+    std::minstd_rand cueRandom{unsigned(defaultNowMs())};
     vector<CommentCard> comments;
     void placeComments(Tick now);
 

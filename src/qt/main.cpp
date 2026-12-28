@@ -1,4 +1,8 @@
 #include "shell_controller.hpp"
+#include "qt_http_client.hpp"
+#include "qt_paths.hpp"
+#include "platform/platform.hpp"
+#include "platform/time.hpp"
 
 #include <QApplication>
 #include <QCryptographicHash>
@@ -132,6 +136,13 @@ int main(int argc, char** argv) {
     if (!server.listen(serverName())) {
         qWarning().noquote() << "NORAD@home: could not start single-instance IPC server:" << server.errorString();
     }
+
+    // Install the QStandardPaths path provider and the QNetworkAccessManager
+    // transport before any config or feed work resolves paths or fetches.
+    static hud::qt::QtPaths qtPaths;
+    static hud::qt::QtHttpClient qtHttp;
+    hud::setPaths(&qtPaths);
+    hud::setHttpClient(&qtHttp);
 
     hud::qt::ShellController controller;
     controller.initialize(configPath, explicitConfig);

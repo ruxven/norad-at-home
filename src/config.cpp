@@ -1,5 +1,6 @@
 #include "instruments.hpp"
 #include "json_util.hpp"
+#include "platform/platform.hpp"
 #include <filesystem>
 #include <system_error>
 
@@ -304,11 +305,18 @@ wstring restorePreferences(const wstring& portable,const wstring& local,Config& 
         return std::filesystem::copy_file(std::filesystem::path(from),std::filesystem::path(to),
                                           std::filesystem::copy_options::none,ec) && !ec;
     };
+    const auto previous=legacySettingsPath();
+    const bool hasPrevious=!previous.empty() && previous!=local && previous!=portable;
     if(!local.empty()){
         auto prefix=local.substr(0,local.find_last_of(L'.'));
         for(auto suffix:{L".weather.json",L".satellites.csv",L".satellites.csv.retry",L".energy.json"}){
             auto dest=prefix+suffix,old=legacy(local)+suffix;
             if(!plain(dest) && plain(old))copyNew(old,dest);
+            if(hasPrevious){
+                auto legacyPrefix=previous.substr(0,previous.find_last_of(L'.'));
+                auto prev=legacyPrefix+suffix;
+                if(!plain(dest) && plain(prev))copyNew(prev,dest);
+            }
         }
     }
     for(auto file:{portable,local})if(!file.empty() && loadConfig(file,c))return file;
@@ -318,6 +326,10 @@ wstring restorePreferences(const wstring& portable,const wstring& local,Config& 
         if(copyNew(old,file))return file;
         if(file!=local && !local.empty() && copyNew(old,local))return local;
         return file;
+    }
+    if(hasPrevious && plain(previous) && loadConfig(previous,c)){
+        if(!local.empty() && copyNew(previous,local))return local;
+        return previous;
     }
     c.color=c.skinPrimary();
     return portable;

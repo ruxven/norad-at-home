@@ -1,5 +1,6 @@
 #include "../instruments.hpp"
 #include "../json_util.hpp"
+#include "platform.hpp"
 #include <filesystem>
 #include <shlobj.h>
 
@@ -8,9 +9,8 @@ using Json = json::Json;
 
 wstring settingsPath(bool fallback) {
     if (fallback) {
-        wchar_t folder[MAX_PATH]{};
-        if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, folder))) return {};
-        return wstring(folder) + L"\\norad-at-home.json";
+        const auto dir = paths()->configDir();
+        return dir.empty() ? wstring{} : dir + L"\\norad-at-home.json";
     }
     wchar_t exe[32768]{};
     GetModuleFileNameW(nullptr, exe, 32768);

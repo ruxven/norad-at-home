@@ -4,6 +4,7 @@
 #include "qt_util.hpp"
 
 #include "instruments.hpp"
+#include "platform/platform.hpp"
 
 #include <QAction>
 #include <QApplication>
@@ -16,6 +17,7 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
 namespace hud::qt {
@@ -98,6 +100,21 @@ bool ShellController::initialize(const QString& configPath, bool explicitConfig)
         configPath_ = toQString(chosen);
     }
     if (configPath_.isEmpty()) configPath_ = toQString(settingsPath(true));
+    {
+        const auto profile = toWString(configPath_);
+        if (!profile.empty()) {
+            const auto slash = profile.find_last_of(L"/\\");
+            const auto dot = profile.find_last_of(L'.');
+            const bool hasExtension = dot != wstring::npos &&
+                (slash == wstring::npos || dot > slash);
+            const auto prefix = hasExtension ? profile.substr(0, dot) : profile;
+            weatherPath_ = toQString(prefix + L".weather.json");
+        } else if (const auto dir = paths()->configDir(); !dir.empty()) {
+            weatherPath_ = toQString(dir + L"/norad-at-home.weather.json");
+        }
+        weatherPlace_ = config_.place;
+        weather_.load(toWString(weatherPath_), weatherPlace_, utcSeconds());
+    }
 
     wasWindowed_ = config_.windowed;
     activeMask_ = config_.active().mask;
@@ -309,8 +326,34 @@ void ShellController::updateModel(bool record, bool next) {
     if (record) lastSample_ = now;
     updateClocks(model_, active, utc);
     Sample sample{};
+    updateWeather(sample, active, utc);
     model_.update(active, sample, now, record, next);
     refreshOverlay();
+}
+
+void ShellController::updateWeather(Sample& sample, const Config& active, Tick utc) {
+    if (!active.wantsWeather() || !active.place.valid()) return;
+    const Place place = active.place;
+    if (place.name != weatherPlace_.name || place.lat != weatherPlace_.lat ||
+        place.lon != weatherPlace_.lon) {
+        weatherTask_ = {};
+        weatherPlace_ = place;
+        weather_ = WeatherCache{};
+        weather_.load(toWString(weatherPath_), place, utc);
+    }
+    if (weatherTask_.valid() &&
+        weatherTask_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        auto report = weatherTask_.get();
+        weather_.accept(std::move(report.weather), utc);
+        weather_.save(toWString(weatherPath_), place);
+    }
+    if (!weatherTask_.valid() && weather_.due(utc)) {
+        weather_.attempted = utc;
+        weather_.save(toWString(weatherPath_), place);
+        weatherTask_ = std::async(std::launch::async, forecast, place);
+    }
+    applyWeather(sample, weather_.data, config_, utc);
+    sample.weatherUnavailable = weather_.failed() && !weatherTask_.valid();
 }
 
 void ShellController::applyChangedActiveView() {

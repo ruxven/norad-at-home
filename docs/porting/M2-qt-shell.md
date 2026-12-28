@@ -15,7 +15,7 @@ Targets:
 - `norad_qt_shell_tests` (Linux always, Windows with `NORAD_BUILD_TESTS=ON`).
 - `norad_qt_no_win32_headers`: configure/build check (`cmake/check_no_win32_qt.cmake`) that fails if `src/qt` sources include Win32/GDI+ headers or use Win32/GDI+ APIs.
 
-On Windows the Qt target links a dedicated `norad_core_neutral` archive (platform-neutral sources plus `storage_win32.cpp`) instead of the full legacy `norad_core`. This keeps GDI+/legacy UI objects out of the Qt executable; the only feed symbols needed by neutral core use an injectable empty fallback until M4a's HTTP backend. The legacy target still builds and links exactly as before.
+On Windows the Qt target links a dedicated `norad_core_neutral` archive (platform-neutral sources plus `storage_win32.cpp`) instead of the full legacy `norad_core`. This keeps GDI+/legacy UI objects out of the Qt executable; neutral feed code uses the `HttpClient` seam, and the Qt shell installs the `QNetworkAccessManager` backend from M4a. The legacy target still builds and links exactly as before.
 
 ## Linux build and run
 
@@ -144,6 +144,7 @@ Core tests continue to cover config migration and POSIX/Win32 storage round-trip
 ## Deferred to later milestones
 
 - M3: real `QPainter` port of `render.cpp`/map/screen saver and skin paint includes; current overlay is a placeholder.
-- M4a/M4: `QNetworkAccessManager` `HttpClient`, live feeds, Linux system/media providers, XDG app-data paths.
+- M4a: `QNetworkAccessManager` `HttpClient`, XDG/`QStandardPaths` paths and weather cache wiring (see `M4a-http-and-paths.md`).
+- M4: remaining live feed consumers (`feeds.cpp`/instruments port), Linux system/media providers.
 - M5: full Settings dialog, Map window (search/pan/zoom/details), screen saver window and idle/preview, language switching.
 - M6/M7: Windows provider reintegration, packaging/desktop integration, full Wayland overlay workarounds/HiDPI audit.

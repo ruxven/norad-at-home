@@ -2,8 +2,11 @@
 // tests/instruments.inc. Runs on Linux against norad_core without Win32, GDI+
 // or network access. CHECK stays active under NDEBUG / Release builds.
 #include "instruments.hpp"
+#include "map-search.hpp"
 #include "parsers.hpp"
 #include "json_util.hpp"
+#include "platform/platform.hpp"
+#include "platform/strings.hpp"
 #include "platform/time.hpp"
 #include "crew-orbits.hpp"
 
@@ -1610,6 +1613,235 @@ bool testPreferencesMigrationPure(){
     return true;
 }
 
+// M4a: platform-neutral path provider, weather/place parsing, caches and
+// HttpClient-backed transport. No network access is needed.
+class FakeHttpClient final : public HttpClient {
+public:
+    std::vector<HttpRequest> requests;
+    std::vector<HttpResponse> replies;
+    size_t next = 0;
+    HttpResponse fetch(const HttpRequest& request) override {
+        requests.push_back(request);
+        if (next >= replies.size()) return {};
+        return replies[next++];
+    }
+};
+
+class TempPaths final : public Paths {
+public:
+    explicit TempPaths(std::wstring root) : root_(std::move(root)) {}
+    std::wstring configDir() const override { return root_ + L"/config"; }
+    std::wstring dataDir() const override { return root_ + L"/data"; }
+    std::wstring cacheDir() const override { return root_ + L"/cache"; }
+private:
+    std::wstring root_;
+};
+
+bool testM4aParsingCacheAndPaths(){
+    CHECK(parseAddress("203.0.113.42\r\n", false) == L"203.0.113.42");
+    CHECK(parseAddress("2001:db8::a", true) == L"2001:db8::a");
+    CHECK(parseAddress("2001:DB8::A", true) == L"2001:db8::a");
+    CHECK(parseAddress("2001:db8::1", false).empty());
+    CHECK(parseAddress("123.1.1.256", false).empty());
+    CHECK(parseAddress("<html>", true).empty());
+    CHECK(parseAddress(std::string("1.1.1.1\0x", 9), false).empty());
+    CHECK(reportUrl(L"https://example.com/a"));
+    CHECK(!reportUrl(L"http://example.com/a"));
+    CHECK(!reportUrl(L"https://example.local/a"));
+    CHECK(streetVersion(R"({"tiles":["https://tiles.openfreemap.org/planet/20261201/{z}/{x}/{y}.pbf"]})") ==
+          L"/planet/20261201/");
+    CHECK(streetVersion(R"({"tiles":["https://evil.example/planet/x/{z}"]})").empty());
+
+    const std::string weatherBody = R"({
+        "current":{"temperature_2m":18.5,"weather_code":2},
+        "daily":{
+            "time":["2026-12-28","2026-12-29"],
+            "temperature_2m_min":[9.2,10.1],
+            "temperature_2m_max":[19.1,20.3],
+            "precipitation_probability_max":[10,35],
+            "weather_code":[2,61]
+        }
+    })";
+    auto forecastReport = parseWeather(weatherBody);
+    CHECK(forecastReport.error.empty() && forecastReport.weather.fetched != 0);
+    CHECK(std::abs(forecastReport.weather.temp - 18.5) < 0.001);
+    CHECK(forecastReport.weather.sky == L"CLOUDY" && forecastReport.weather.currentCode == 2);
+    CHECK(forecastReport.weather.rain == 10 && forecastReport.weather.days.size() == 2);
+    CHECK(forecastReport.weather.days[1].date.wYear == 2026 && forecastReport.weather.days[1].rain == 35);
+    CHECK(parseWeather("{}").error == L"Forecast unavailable");
+    CHECK(parseWeather("not json").weather.fetched == 0);
+
+    const std::string citiesBody = R"({"results":[
+        {"name":"São Paulo","latitude":-23.55,"longitude":-46.63,"admin1":"São Paulo","country_code":"BR","feature_code":"PPL"},
+        {"name":"Pico","latitude":1,"longitude":2,"feature_code":"PK"},
+        {"name":"Mariposa","latitude":37.48,"longitude":-119.97,"admin1":"California","country_code":"US","feature_code":"PPLA3"}
+    ]})";
+    auto reply = search::decodeCities(citiesBody, L"São Paulo, Brazil");
+    CHECK(!reply.failed && reply.results.size() == 2);
+    CHECK(reply.results[0].place.name == L"São Paulo" && reply.results[0].rank == 0);
+    CHECK(reply.results[0].place.region == L", BR");
+    auto places = parsePlaces(citiesBody);
+    CHECK(places.matches.size() == 3 && places.error.empty());
+    CHECK(parsePlaces("{}").error == L"No match. Try a city and country code.");
+    CHECK(search::fold(L"S\u00c3O-PAULO") == search::fold(L"sao paulo"));
+
+    const auto root = std::filesystem::temp_directory_path() /
+        ("norad-core-m4a-" + std::to_string(processSeed()));
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+    TempPaths provider(root.wstring());
+    setPaths(&provider);
+    CHECK(settingsPath(true) == root.wstring() + L"/config/norad-at-home.json");
+    CHECK(paths()->dataDir() == root.wstring() + L"/data");
+    Config config;
+    config.columns = 4;
+    CHECK(saveConfig(settingsPath(true), config));
+    Config loaded;
+    CHECK(loadConfig(settingsPath(true), loaded) && loaded.columns == 4);
+    setPaths(nullptr);
+
+    Place place{L"Tokyo", 35.6895, 139.6917, L", JP"};
+    WeatherCache cache;
+    const Tick now = 1000000;
+    cache.accept(parseWeather(weatherBody).weather, now);
+    CHECK(cache.data.fetched == now && cache.attempted == now);
+    const auto cachePath = (root / "weather.json").wstring();
+    CHECK(cache.save(cachePath, place));
+    WeatherCache restored;
+    CHECK(restored.load(cachePath, place, now + 30) && restored.data.fetched == now);
+    CHECK(restored.data.days.size() == 2);
+    WeatherCache wrongPlace;
+    CHECK(!wrongPlace.load(cachePath, Place{L"Osaka", 34.7, 135.5}, now + 30));
+    CHECK(!restored.load(cachePath, place, now + 24 * WeatherCache::hour + 1));
+
+    Config display;
+    display.fahrenheit = false;
+    display.place = place;
+    Sample sample{};
+    applyWeather(sample, restored.data, display, now + 120);
+    CHECK(sample[Weather].digits == L"19" && sample[Weather].unit == L"°C");
+    CHECK(sample.week.size() == 2 && !sample.cachedWeek && sample.weatherCode == 2);
+    applyWeather(sample, restored.data, display, now + WeatherCache::hour + 10);
+    CHECK(sample[Weather].detail == L"OLD 60m" && sample.cachedWeek);
+
+    auto energyPath = (root / "energy.json").wstring();
+    {
+        EnergyMeter meter;
+        meter.load(energyPath);
+        meter.date = 20261228;
+        meter.wh[1].day = 1.25;
+        meter.wh[1].month = 12.5;
+        meter.dirty = true;
+        meter.save();
+    }
+    {
+        EnergyMeter meter;
+        meter.load(energyPath);
+        CHECK(meter.date == 20261228 && std::abs(meter.wh[1].day - 1.25) < 0.001);
+    }
+    std::filesystem::remove_all(root, ec);
+    return true;
+}
+
+const std::string& weatherBodyForTest(){
+    static const std::string body = R"({"current":{"temperature_2m":18.5,"weather_code":2},
+        "daily":{"time":["2026-12-28"],"temperature_2m_min":[9.2],"temperature_2m_max":[19.1],
+        "precipitation_probability_max":[10],"weather_code":[2]}})";
+    return body;
+}
+const std::string& citiesBodyForTest(){
+    static const std::string body = R"({"results":[{"name":"Tokyo","latitude":35.6895,
+        "longitude":139.6917,"admin1":"Tokyo","country_code":"JP","feature_code":"PPL"}]})";
+    return body;
+}
+bool testM4aHttpTransport(){
+    FakeHttpClient fake;
+    setHttpClient(&fake);
+    fake.replies.push_back({200, "feed", {}, {}, 0});
+    CHECK(downloadFeed(L"news.google.com", L"/rss/search?q=x") == "feed");
+    CHECK(fake.requests.size() == 1);
+    CHECK(fake.requests[0].url == L"https://news.google.com/rss/search?q=x");
+    CHECK(fake.requests[0].timeoutMs == 2200);
+    CHECK(fake.requests[0].maxBytes == 1024 * 1024);
+    CHECK(!fake.requests[0].followRedirects);
+    CHECK(fake.requests[0].userAgent.rfind(L"norad-at-home/", 0) == 0);
+
+    fake.replies.push_back({200, "rss", {}, {}, 0});
+    CHECK(downloadFeed(L"example.com", L"/feed/") == "rss");
+    CHECK(fake.requests.back().maxBytes == 768 * 1024);
+    CHECK(fake.requests.back().timeoutMs == 2200);
+    fake.replies.push_back({200, "alerts", {}, {}, 0});
+    CHECK(downloadFeed(L"api.weather.gov", L"/alerts/active") == "alerts");
+    CHECK(fake.requests.back().maxBytes == 16 * 1024 * 1024);
+    CHECK(fake.requests.back().timeoutMs == 10000);
+
+    fake.replies.push_back({200, "orbits", {}, {}, 0});
+    CHECK(fetchOrbits() == "orbits");
+    CHECK(fake.requests.back().url == L"https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=csv");
+    CHECK(fake.requests.back().maxBytes == 8 * 1024 * 1024);
+    CHECK(fake.requests.back().timeoutMs == 6000);
+
+    unsigned retry = 0;
+    fake.replies.push_back({200, "lookup", {}, {}, 0});
+    CHECK(downloadLookup(L"example.com", L"/lookup", retry) == "lookup");
+    CHECK(fake.requests.back().maxBytes == 1024 * 1024);
+    CHECK(fake.requests.back().timeoutMs == 10000);
+
+    fake.replies.push_back({200, citiesBodyForTest(), {}, {}, 0});
+    auto places = searchPlaces(L"Mariposa, CA");
+    CHECK(places.matches.size() == 1 && places.matches[0].name == L"Tokyo");
+    CHECK(fake.requests.back().url.rfind(L"https://geocoding-api.open-meteo.com/v1/search?", 0) == 0);
+    CHECK(fake.requests.back().url.find(L"Mariposa%2C%20CA") != wstring::npos);
+    CHECK(fake.requests.back().maxBytes == 262144);
+
+    fake.replies.push_back({200, citiesBodyForTest(), {}, {}, 0});
+    auto cities = search::cities(L"Tokyo", Language::English);
+    CHECK(cities.results.size() == 1 && cities.results[0].place.name == L"Tokyo");
+    CHECK(fake.requests.back().timeoutMs == 2200);
+
+    fake.replies.push_back({200, weatherBodyForTest(), {}, {}, 0});
+    auto weather = forecast(Place{L"Tokyo", 35.6895, 139.6917});
+    CHECK(weather.error.empty() && weather.weather.days.size() == 1);
+    CHECK(fake.requests.back().url.rfind(L"https://api.open-meteo.com/v1/forecast?latitude=35.6895&longitude=139.6917", 0) == 0);
+
+    // Provider backoff: 429 with Retry-After blocks the next call for that host.
+    unsigned delay = 0;
+    fake.replies.push_back({429, {}, {}, {}, 120});
+    CHECK(downloadLookup(L"retry.example", L"/a", delay).empty());
+    CHECK(delay == 300);
+    const size_t sent = fake.requests.size();
+    CHECK(downloadLookup(L"retry.example", L"/b", delay).empty());
+    CHECK(fake.requests.size() == sent && delay > 0 && delay <= 300);
+
+    // A 200 response above maxBytes is rejected.
+    fake.replies.push_back({200, std::string(64, 'x'), {}, {}, 0});
+    unsigned tileRetry = 0;
+    CHECK(terrainData(1, 2, 3, tileRetry).size() == 64);
+    fake.replies.push_back({200, std::string(513 * 1024, 'x'), {}, {}, 0});
+    CHECK(terrainData(1, 2, 3, tileRetry).empty());
+    CHECK(fake.requests.back().maxBytes == 512 * 1024);
+    CHECK(fake.requests.back().timeoutMs == 2200);
+
+    fake.replies.push_back({200, "{\"ac\":[]}", {}, {}, 0});
+    Place center{L"Tokyo", 35.6895, 139.6917};
+    auto planes = fetchMapAircraft(center, true, 0);
+    CHECK(planes.ok && planes.planes.empty());
+    CHECK(fake.requests.back().url.rfind(L"https://api.adsb.lol/v2/point/35.6895/139.6917/", 0) == 0);
+    CHECK(fake.requests.back().maxBytes == 1024 * 1024);
+    CHECK(fake.requests.back().timeoutMs == 6000);
+
+    fake.replies.push_back({200, "{\"results\":[]}", {}, {}, 0});
+    auto launches = fetchLaunches(true);
+    CHECK(launches.items.empty());
+    CHECK(fake.requests.back().url.rfind(L"https://lldev.thespacedevs.com/2.3.0/launches/upcoming/", 0) == 0);
+    CHECK(fake.requests.back().timeoutMs == 45000);
+    CHECK(fake.requests.back().maxBytes == 3 * 1024 * 1024);
+
+    setHttpClient(nullptr);
+    return true;
+}
+
 } // namespace
 
 int main(){
@@ -1631,6 +1863,8 @@ int main(){
         {"map_alerts_and_cards",testMapAlertsPure},
         {"config_persistence_and_migration",testConfigPersistenceAndMigration},
         {"preferences_migration_and_dirs",testPreferencesMigrationPure},
+        {"m4a_parsing_cache_and_paths",testM4aParsingCacheAndPaths},
+        {"m4a_http_transport",testM4aHttpTransport},
     };
     int failed=0;
     for(const auto& c:cases){

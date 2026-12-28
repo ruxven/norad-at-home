@@ -6,6 +6,7 @@
 #include <QObject>
 #include <QString>
 
+#include <future>
 #include <vector>
 
 class QAction;
@@ -55,6 +56,7 @@ public:
     void change();
     void placeOverlay();
     void updateModel(bool record, bool next);
+    void updateWeather(Sample& sample, const Config& active, Tick utc);
     void refreshOverlay();
     void requestSave();
     void saveNow();
@@ -113,6 +115,11 @@ private:
     Mode activeMode_ = AllMode;
     bool activeMusic_ = true;
     Tick lastSample_ = 0;
+
+    QString weatherPath_;
+    WeatherCache weather_;
+    Place weatherPlace_;
+    std::future<Report> weatherTask_;
 
     OverlayWidget* overlay_ = nullptr;
     MapPlaceholder* mapWindow_ = nullptr;

@@ -4,6 +4,9 @@
 #include "qt/placeholder_windows.hpp"
 #include "qt/shell_controller.hpp"
 #include "qt/qt_util.hpp"
+#include "qt/qt_http_client.hpp"
+#include "qt/qt_paths.hpp"
+#include "platform/platform.hpp"
 
 #include <QAction>
 #include <QApplication>
@@ -15,8 +18,12 @@
 #include <QMenu>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QLocale>
 #include <QScreen>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QThread>
+#include <QUrl>
 
 #include <chrono>
 #include <filesystem>
@@ -319,6 +326,301 @@ bool testSingleInstanceIpcAndQuit() {
     return true;
 }
 
+bool testQtPathsAndXdgLocations() {
+    const auto root = tempRoot("paths");
+    const auto config = root / "config";
+    const auto data = root / "data";
+    const auto cache = root / "cache";
+    std::error_code ec;
+    std::filesystem::create_directories(config, ec);
+    std::filesystem::create_directories(data, ec);
+    std::filesystem::create_directories(cache, ec);
+
+    const QByteArray oldConfig = qgetenv("XDG_CONFIG_HOME");
+    const QByteArray oldData = qgetenv("XDG_DATA_HOME");
+    const QByteArray oldCache = qgetenv("XDG_CACHE_HOME");
+    qputenv("XDG_CONFIG_HOME", QFile::encodeName(QString::fromStdWString(config.wstring())));
+    qputenv("XDG_DATA_HOME", QFile::encodeName(QString::fromStdWString(data.wstring())));
+    qputenv("XDG_CACHE_HOME", QFile::encodeName(QString::fromStdWString(cache.wstring())));
+
+    QApplication::setApplicationName(QStringLiteral("norad-at-home"));
+    QApplication::setOrganizationName(QString());
+    QtPaths qtPaths;
+    CHECK(toQString(qtPaths.configDir()) ==
+          QString::fromStdWString(config.wstring()) + QStringLiteral("/norad-at-home"));
+    CHECK(toQString(qtPaths.dataDir()) ==
+          QString::fromStdWString(data.wstring()) + QStringLiteral("/norad-at-home"));
+    CHECK(toQString(qtPaths.cacheDir()) ==
+          QString::fromStdWString(cache.wstring()) + QStringLiteral("/norad-at-home"));
+    setPaths(&qtPaths);
+    CHECK(settingsPath(true) == qtPaths.configDir() + L"/norad-at-home.json");
+    setPaths(nullptr);
+
+    if (oldConfig.isEmpty()) qunsetenv("XDG_CONFIG_HOME");
+    else qputenv("XDG_CONFIG_HOME", oldConfig);
+    if (oldData.isEmpty()) qunsetenv("XDG_DATA_HOME");
+    else qputenv("XDG_DATA_HOME", oldData);
+    if (oldCache.isEmpty()) qunsetenv("XDG_CACHE_HOME");
+    else qputenv("XDG_CACHE_HOME", oldCache);
+    std::filesystem::remove_all(root, ec);
+    return true;
+}
+
+bool testQtHttpClientTransport() {
+    QTcpServer server;
+    CHECK(server.listen(QHostAddress::LocalHost, 0));
+    const quint16 port = server.serverPort();
+    QByteArray lastRequest;
+    QByteArray postBody;
+    std::function<QByteArray(const QByteArray&)> handler;
+
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+        while (QTcpSocket* socket = server.nextPendingConnection()) {
+            QObject::connect(socket, &QTcpSocket::readyRead, socket, [&, socket]() {
+                QByteArray buffer = socket->property("noradBuf").toByteArray();
+                buffer += socket->readAll();
+                socket->setProperty("noradBuf", buffer);
+                const int headerEnd = buffer.indexOf("\r\n\r\n");
+                if (headerEnd < 0) return;
+                const QByteArray head = buffer.left(headerEnd);
+                int contentLength = 0;
+                for (const QByteArray& line : head.split('\n')) {
+                    const QByteArray trimmed = line.trimmed();
+                    if (trimmed.toLower().startsWith("content-length:")) {
+                        contentLength = trimmed.mid(15).trimmed().toInt();
+                    }
+                }
+                if (buffer.size() < headerEnd + 4 + contentLength) return;
+                if (buffer.contains("\r\n\r\n")) {
+                    const int bodyStart = headerEnd + 4;
+                    const QByteArray body = buffer.mid(bodyStart, contentLength);
+                    if (!body.isEmpty()) postBody = body;
+                }
+                if (socket->property("noradHandled").toBool()) return;
+                socket->setProperty("noradHandled", true);
+                lastRequest = buffer;
+                const QByteArray response = handler(buffer);
+                if (response.isEmpty()) return; // deliberate timeout test
+                socket->write(response);
+                socket->flush();
+                socket->disconnectFromHost();
+            });
+            QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        }
+    });
+
+    const auto makeResponse = [](const QByteArray& status, const QByteArray& headers,
+                                 const QByteArray& body) {
+        return "HTTP/1.1 " + status + "\r\n" + headers + "Content-Length: " +
+               QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    };
+    const QString base = QStringLiteral("http://127.0.0.1:") + QString::number(port);
+    QtHttpClient client;
+
+    // Plain GET, custom header, user agent.
+    handler = [&](const QByteArray&) {
+        return makeResponse("200 OK", "Content-Type: text/plain; charset=utf-8\r\n", "hello");
+    };
+    HttpRequest request;
+    request.url = toWString(base + QStringLiteral("/plain"));
+    request.headers.push_back({L"X-Test", L"abc"});
+    request.userAgent = L"norad-test/1.0";
+    request.timeoutMs = 2000;
+    HttpResponse response = client.fetch(request);
+    CHECK(response.ok() && response.status == 200);
+    CHECK(response.body == "hello");
+    CHECK(response.contentType == L"text/plain; charset=utf-8");
+    CHECK(lastRequest.startsWith("GET /plain HTTP/1.1\r\n"));
+    CHECK(lastRequest.contains("X-Test: abc\r\n"));
+    CHECK(lastRequest.contains("User-Agent: norad-test/1.0\r\n"));
+
+    // Gzip response is transparently decoded by QNetworkAccessManager.
+    const QByteArray rawJson = R"({"ok":true,"message":"hello gzip"})";
+    const QByteArray gzipBody = QByteArray::fromBase64(
+        "H4sIAAAAAAAC/6tWys9WsiopKk3VUcpNLS5OTE9VslLKSM3JyVdIr8osUKoFACKbew0iAAAA");
+    handler = [&](const QByteArray&) {
+        return makeResponse("200 OK", "Content-Encoding: gzip\r\nContent-Type: application/json\r\n",
+                            gzipBody);
+    };
+    request = {};
+    request.url = toWString(base + QStringLiteral("/gzip"));
+    request.timeoutMs = 2000;
+    response = client.fetch(request);
+    CHECK(response.ok() && response.status == 200 && response.body == rawJson.toStdString());
+
+    // Deflate response as well.
+    const QByteArray deflateBody = QByteArray::fromBase64(
+        "eJyrVsrPVrIqKSpN1VHKTS0uTkxPVbJSykjNyclXSK/KLFCqBQDL/QvS");
+    handler = [&](const QByteArray&) {
+        return makeResponse("200 OK", "Content-Encoding: deflate\r\nContent-Type: application/json\r\n",
+                            deflateBody);
+    };
+    request.url = toWString(base + QStringLiteral("/deflate"));
+    response = client.fetch(request);
+    CHECK(response.ok() && response.body == rawJson.toStdString());
+
+    // Redirects are off by default and followed when requested.
+    handler = [&](const QByteArray& raw) {
+        if (raw.startsWith("GET /redirect ")) {
+            return makeResponse("302 Found",
+                                "Location: " + base.toLatin1() + "/final\r\n", {});
+        }
+        return makeResponse("200 OK", "Content-Type: text/plain\r\n", "final");
+    };
+    request = {};
+    request.url = toWString(base + QStringLiteral("/redirect"));
+    request.timeoutMs = 2000;
+    request.followRedirects = false;
+    response = client.fetch(request);
+    CHECK(response.status == 302 && response.error.empty());
+    request.followRedirects = true;
+    response = client.fetch(request);
+    CHECK(response.ok() && response.status == 200 && response.body == "final");
+    CHECK(lastRequest.startsWith("GET /final "));
+
+    // Retry-After numeric and HTTP-date parsing.
+    handler = [&](const QByteArray& raw) {
+        if (raw.startsWith("GET /retry-date ")) {
+            const QDateTime when = QDateTime::currentDateTimeUtc().addSecs(30);
+            const QByteArray date = QLocale::c()
+                .toString(when, QStringLiteral("ddd, dd MMM yyyy HH:mm:ss 'GMT'"))
+                .toLatin1();
+            return makeResponse("503 Service Unavailable", "Retry-After: " + date + "\r\n", {});
+        }
+        return makeResponse("429 Too Many Requests", "Retry-After: 7\r\n", {});
+    };
+    request = {};
+    request.url = toWString(base + QStringLiteral("/retry"));
+    request.timeoutMs = 2000;
+    response = client.fetch(request);
+    CHECK(response.status == 429 && response.retryAfterSeconds == 7);
+    request.url = toWString(base + QStringLiteral("/retry-date"));
+    response = client.fetch(request);
+    CHECK(response.status == 503 && response.retryAfterSeconds >= 25 &&
+          response.retryAfterSeconds <= 35);
+
+    // Body cap aborts oversized responses; exact limit succeeds.
+    handler = [&](const QByteArray& raw) {
+        const QByteArray body = raw.startsWith("GET /exact ") ? QByteArray(10, 'x')
+                                                             : QByteArray(100, 'x');
+        return makeResponse("200 OK", "Content-Type: application/octet-stream\r\n", body);
+    };
+    request = {};
+    request.url = toWString(base + QStringLiteral("/exact"));
+    request.timeoutMs = 2000;
+    request.maxBytes = 10;
+    response = client.fetch(request);
+    CHECK(response.ok() && response.body == std::string(10, 'x'));
+    request.url = toWString(base + QStringLiteral("/large"));
+    response = client.fetch(request);
+    CHECK(!response.error.empty() && response.body.size() <= 10);
+
+    // POST body and headers reach the server.
+    handler = [&](const QByteArray&) {
+        return makeResponse("200 OK", "Content-Type: application/json\r\n", "posted");
+    };
+    request = {};
+    request.url = toWString(base + QStringLiteral("/graphql"));
+    request.method = L"POST";
+    request.body = R"({"query":"x"})";
+    request.headers.push_back({L"Content-Type", L"application/json"});
+    request.headers.push_back({L"Digitraffic-User", L"ZIPFX/NORAD-at-home"});
+    request.timeoutMs = 2000;
+    response = client.fetch(request);
+    CHECK(response.ok() && response.body == "posted");
+    CHECK(lastRequest.startsWith("POST /graphql HTTP/1.1\r\n"));
+    CHECK(lastRequest.contains("Digitraffic-User: ZIPFX/NORAD-at-home\r\n"));
+    CHECK(postBody == QByteArray(R"({"query":"x"})"));
+
+    // Timeout aborts a stalled response quickly.
+    handler = [&](const QByteArray&) { return QByteArray(); };
+    request = {};
+    request.url = toWString(base + QStringLiteral("/slow"));
+    request.timeoutMs = 250;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    response = client.fetch(request);
+    CHECK(elapsed.elapsed() < 3000);
+    CHECK(!response.error.empty() && response.status == 0);
+
+    // Invalid URLs fail before touching the network.
+    request = {};
+    request.url = L"ftp://example.com/file";
+    response = client.fetch(request);
+    CHECK(!response.error.empty());
+
+    server.close();
+    std::error_code ec;
+    (void)ec;
+    return true;
+}
+
+class FakeWeatherClient final : public HttpClient {
+public:
+    int calls = 0;
+    std::vector<HttpRequest> requests;
+    HttpResponse fetch(const HttpRequest& request) override {
+        ++calls;
+        requests.push_back(request);
+        HttpResponse response;
+        response.status = 200;
+        response.body = R"({"current":{"temperature_2m":18.5,"weather_code":2},
+            "daily":{"time":["2026-12-28"],"temperature_2m_min":[9.2],
+            "temperature_2m_max":[19.1],"precipitation_probability_max":[10],
+            "weather_code":[2]}})";
+        return response;
+    }
+};
+
+bool testShellWeatherFetchAndCache() {
+    const auto root = tempRoot("weather");
+    const auto profile = root / "weather-profile.json";
+    Config seed;
+    seed.fahrenheit = false;
+    seed.place = Place{L"Tokyo", 35.6895, 139.6917, L", JP"};
+    CHECK(seed.wantsWeather());
+    CHECK(saveConfig(profile.wstring(), seed));
+
+    {
+        FakeWeatherClient fake;
+        setHttpClient(&fake);
+        ShellController controller;
+        CHECK(controller.initialize(QString::fromStdWString(profile.wstring()), true));
+        controller.start(false, false, false, false, false);
+        const bool updated = waitFor([&] {
+            controller.updateModel(false, false);
+            return controller.model().sample[Weather].digits == L"19";
+        }, 3000);
+        CHECK(updated);
+        CHECK(controller.model().sample[Weather].unit == L"°C");
+        CHECK(controller.model().sample.week.size() == 1);
+        CHECK(fake.calls == 1);
+        if (!fake.requests.empty()) {
+            CHECK(fake.requests[0].url.rfind(
+                      L"https://api.open-meteo.com/v1/forecast?latitude=35.6895&longitude=139.6917", 0) == 0);
+            CHECK(fake.requests[0].maxBytes == 262144);
+        }
+        CHECK(std::filesystem::exists(root / "weather-profile.weather.json"));
+        controller.shutdown();
+        setHttpClient(nullptr);
+    }
+    {
+        // A second run restores the cached forecast without issuing a request.
+        FakeWeatherClient fake;
+        setHttpClient(&fake);
+        ShellController controller;
+        CHECK(controller.initialize(QString::fromStdWString(profile.wstring()), true));
+        controller.updateModel(false, false);
+        CHECK(controller.model().sample[Weather].digits == L"19");
+        CHECK(fake.calls == 0);
+        controller.shutdown();
+        setHttpClient(nullptr);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -333,6 +635,9 @@ int main() {
         {"overlay_placement_and_config", testOverlayPlacementAndConfigRoundTrip},
         {"parent_directories_on_save", testParentDirectoriesCreatedOnSave},
         {"single_instance_ipc_and_quit", testSingleInstanceIpcAndQuit},
+        {"qt_paths_and_xdg_locations", testQtPathsAndXdgLocations},
+        {"qt_http_client_transport", testQtHttpClientTransport},
+        {"shell_weather_fetch_and_cache", testShellWeatherFetchAndCache},
     };
     int passed = 0;
     for (const auto& item : cases) {

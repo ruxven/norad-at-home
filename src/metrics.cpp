@@ -51,6 +51,8 @@ wstring parseAddress(const std::string& body,bool ipv6){
     if(InetPtonA(family,value.c_str(),&binary)!=1 || !InetNtopW(family,&binary,address,INET6_ADDRSTRLEN))return {};
     return address;
 }
+
+
 #include "readings.inc"
 static Tick ticks(FILETIME t) {return (Tick(t.dwHighDateTime)<<32)|t.dwLowDateTime;}
 // The MinGW endpointvolume header only forward-declares IAudioMeterInformation.

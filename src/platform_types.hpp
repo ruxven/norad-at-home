@@ -52,6 +52,7 @@ struct CalendarTime {
 using ColorRef = std::uint32_t; // 0x00BBGGRR, matches Win32 COLORREF layout
 struct Rect  { long left = 0; long top = 0; long right = 0; long bottom = 0; };
 struct Point { long x = 0; long y = 0; };
+using HDC = void*;
 #endif
 
 inline constexpr ColorRef rgb(unsigned r, unsigned g, unsigned b) {
