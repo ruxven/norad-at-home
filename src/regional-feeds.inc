@@ -14,7 +14,7 @@ wstring clean(wstring s,size_t limit=720){
     if(s.size()>limit){
         auto last=s.rfind(L' ',limit);
         s.resize(last!=wstring::npos && last>limit*2/3?last:limit);
-        if(!s.empty() && IS_HIGH_SURROGATE(s.back()))s.pop_back();
+        if(!s.empty() && isHighSurrogate(s.back()))s.pop_back();
         s+=L"…";
     }
     return s;
@@ -42,8 +42,8 @@ bool point(Contact& p,const J& geo){
     return str(geo,"type")==L"Point" && std::abs(p.lon)<=180 && std::abs(p.lat)<=90;
 }
 wstring words(wstring s){
-    CharUpperBuffW(s.data(),DWORD(s.size()));
-    for(auto& ch:s)if(!iswalnum(ch) && ch<256)ch=L' ';
+    upperInPlace(s);
+    for(auto& ch:s)if(!isAlnumW(ch) && ch<256)ch=L' ';
     auto last=std::unique(s.begin(),s.end(),[](auto a,auto b){return a==L' ' && b==L' ';});
     s.erase(last,s.end());
     return L" "+s+L" ";

@@ -1,5 +1,7 @@
 #include "instruments.hpp"
-#include <compressapi.h>
+#include "platform/compression.hpp"
+#include "platform/resources.hpp"
+#include "platform/text.hpp"
 #include <cstring>
 #include <sstream>
 #include <fstream>
@@ -18,30 +20,25 @@ vector<string> columns(string_view s,char sep){
     return v;
 }
 string tile(char tag,const Place& p,double range){
-    auto module=GetModuleHandleW(nullptr);
-    auto r=FindResourceW(module,MAKEINTRESOURCEW(4),RT_RCDATA);
-    if(!r)return {};
-    auto data=static_cast<const BYTE*>(LockResource(LoadResource(module,r)));
-    if(!data)return {};
-    auto end=data+SizeofResource(module,r);
-    DECOMPRESSOR_HANDLE h{};
-    if(!CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF,nullptr,&h))return {};
+    auto bundle=resourceData(4);
+    if(bundle.size()<11)return {};
+    const auto* data=reinterpret_cast<const unsigned char*>(bundle.data());
+    const auto* end=data+bundle.size();
     string result;
     while(end-data>=11){
-        char type=data[0];
-        double lat=(data[1]-90)*4+2,lon=(data[2]-90)*4+2;
+        unsigned char type=data[0];
+        double lat=(int(data[1])-90)*4+2,lon=(int(data[2])-90)*4+2;
         uint32_t n=0,m=0;
         memcpy(&n,data+3,4);memcpy(&m,data+7,4);data+=11;
         if(n>size_t(end-data) || m>1024*1024 || !n)break;
-        if(type==tag && (!p.valid() || distanceMiles(p.lat,p.lon,lat,lon)<range)){
+        if(type==static_cast<unsigned char>(tag) && (!p.valid() || distanceMiles(p.lat,p.lon,lat,lon)<range)){
             auto len=result.size();
             result.resize(len+m);
-            size_t actual=0;
-            if(!Decompress(h,const_cast<BYTE*>(data),n,result.data()+len,m,&actual)||actual!=m)result.resize(len);
+            if(!xpressHuffmanDecompress(data,n,result,m))result.resize(len);
         }
         data+=n;
     }
-    CloseDecompressor(h);return result;
+    return result;
 }
 const vector<vector<POINT>>& continents(){
     static const auto paths=[]{
@@ -61,7 +58,8 @@ const vector<vector<POINT>>& continents(){
 }
 wstring telemetryPath(){
     auto p=settingsPath(false);
-    return p.substr(0,p.find_last_of(L"\\/")+1)+L"HUD-sources\\";
+    auto slash=p.find_last_of(L"/\\");
+    return (slash==wstring::npos?wstring{}:p.substr(0,slash+1))+L"HUD-sources/";
 }
 namespace {
 bool number(const string& value,double& n){

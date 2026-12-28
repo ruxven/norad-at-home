@@ -99,7 +99,7 @@ wstring fold(const wstring& value) { return foldPortable(value); }
 } // namespace search
 #endif
 
-#if !defined(_WIN32) || defined(NORAD_NEUTRAL_HTTP)
+#if !defined(_WIN32)
 wstring parseAddress(const std::string& body, bool ipv6) {
     if (body.empty() || body.size() > 64 || body.find('\0') != std::string::npos) return {};
     auto last = body.find_last_not_of(" \t\r\n");

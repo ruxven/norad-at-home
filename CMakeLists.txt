@@ -43,34 +43,44 @@ set(NORAD_CORE_SOURCES_NEUTRAL
   src/layout.cpp
   src/marine.cpp
   src/map-alerts.cpp
+  src/map_neutral.cpp
   src/parsers.cpp
   src/sensor-model.cpp
   src/platform/http_client.cpp
   src/platform/paths_posix.cpp
   src/platform/screens_posix.cpp
   src/platform/storage_posix.cpp
+  src/platform/resources.cpp
+  src/platform/compression.cpp
+  src/platform/png.cpp
   src/satellites.cpp
   src/skins.cpp
-)
-
-# Win32/UI/network/system-coupled or still Win32-API-dependent sources.
-set(NORAD_CORE_SOURCES_WIN32
+  src/feeds.cpp
   src/instruments.cpp
-  src/platform/paths_win32.cpp
-  src/platform/screens_win32.cpp
-  src/platform/storage_win32.cpp
   src/restrictions.cpp
   src/energy.cpp
   src/dsn.cpp
   src/stations.cpp
+  src/receivers.cpp
+)
+
+# Win32/UI/network/system-coupled or still Win32-API-dependent sources.
+if(NOT WIN32)
+  list(APPEND NORAD_CORE_SOURCES_NEUTRAL
+    src/platform/system_posix.cpp
+  )
+endif()
+
+set(NORAD_CORE_SOURCES_WIN32
+  src/platform/paths_win32.cpp
+  src/platform/screens_win32.cpp
+  src/platform/storage_win32.cpp
   src/updater.cpp
   src/map-window.cpp
   src/map-search.cpp
   src/windows-saver.cpp
   src/full-map.cpp
   src/screensaver.cpp
-  src/feeds.cpp
-  src/receivers.cpp
   src/telemetry.cpp
   src/metrics.cpp
   src/cooling.cpp
@@ -109,7 +119,9 @@ else()
   add_library(norad_core STATIC ${NORAD_CORE_SOURCES_NEUTRAL})
   find_package(Threads REQUIRED)
   target_link_libraries(norad_core PUBLIC norad_astronomy Threads::Threads)
-  target_compile_definitions(norad_core PRIVATE NORAD_SKINS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/Skins")
+  target_compile_definitions(norad_core PRIVATE
+    NORAD_SKINS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/Skins"
+    NORAD_RESOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
 # M1 guard: neutral core subset must not include Win32 headers.
@@ -153,10 +165,12 @@ if(WIN32)
   # M2: the Qt shell only needs the platform-neutral core plus file storage.
   # Keeping a dedicated target avoids pulling GDI+/Win32 UI objects from the
   # full legacy norad_core archive into norad-at-home-qt.exe.
-  add_library(norad_core_neutral STATIC ${NORAD_CORE_SOURCES_NEUTRAL} src/platform/storage_win32.cpp src/platform/paths_win32.cpp)
+  add_library(norad_core_neutral STATIC ${NORAD_CORE_SOURCES_NEUTRAL}
+    src/platform/storage_win32.cpp src/platform/paths_win32.cpp
+    src/telemetry.cpp src/metrics.cpp src/cooling.cpp src/media.cpp src/system.cpp)
   target_compile_definitions(norad_core_neutral PUBLIC UNICODE _UNICODE)
   # The Qt QtHttpClient backend supplies the neutral network transport.
-  target_compile_definitions(norad_core_neutral PRIVATE NORAD_NEUTRAL_HTTP)
+  target_compile_definitions(norad_core_neutral PUBLIC NORAD_NEUTRAL_HTTP)
   target_link_libraries(norad_core_neutral PUBLIC norad_astronomy ${NORAD_WIN_LIBS})
   target_include_directories(norad_core_neutral PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src

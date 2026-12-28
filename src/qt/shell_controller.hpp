@@ -1,6 +1,8 @@
 #pragma once
 
 #include "hud.hpp"
+#include "instruments.hpp"
+#include "platform/platform.hpp"
 
 #include <QList>
 #include <QObject>
@@ -96,6 +98,10 @@ private:
     void applyChangedActiveView();
     void updateTrayTooltip();
     QString placeholderSummary() const;
+    void pollSample(const Config& active, Tick now);
+    void updateTraffic(const Config& active, Tick now, Tick utc);
+    void updateLaunch(const Config& active, Tick now);
+    void updateAddress(Sample& sample, const Config& active, Tick now);
 
     Config config_;
     Model model_;
@@ -120,6 +126,33 @@ private:
     WeatherCache weather_;
     Place weatherPlace_;
     std::future<Report> weatherTask_;
+
+    Sampler sampler_;
+    Sample latestSample_;
+    std::future<Sample> sampleTask_;
+    bool haveSample_ = false;
+    Settings settings_;
+    Instruments board_;
+    OrbitCatalog orbitCatalog_;
+    wstring orbitPath_;
+    wstring flightLedger_;
+    std::future<LaunchFeed> launchTask_;
+    LaunchTracker launchTracker_;
+    std::future<AircraftFeed> aircraftTask_;
+    std::future<MarineFeed> marineTask_;
+    std::future<SatelliteSky> satelliteTask_;
+    MapSweep flightSweep_;
+    MapSweep vesselSweep_;
+    Place aircraftRequest_;
+    Place marineRequest_;
+    int marineRequested_ = 0;
+    bool regionalRequest_ = false;
+    bool marineChanged_ = false;
+    Tick nextFlightRequest_ = 0;
+    CruiseService liners_;
+    PublicAddress publicAddress_;
+    std::future<wstring> addressTask_;
+    bool discardAddress_ = false;
 
     OverlayWidget* overlay_ = nullptr;
     MapPlaceholder* mapWindow_ = nullptr;

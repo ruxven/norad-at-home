@@ -17,9 +17,7 @@ wstring MapSubject::cacheKey()const{
 }
 namespace {
 wstring wikiEscape(const wstring& value){
-    int n=WideCharToMultiByte(CP_UTF8,0,value.data(),int(value.size()),nullptr,0,nullptr,nullptr);
-    string bytes(n,0);
-    if(n)WideCharToMultiByte(CP_UTF8,0,value.data(),int(value.size()),bytes.data(),n,nullptr,nullptr);
+    string bytes=utf8FromWide(value);
     wstring out;
     for(unsigned char c:bytes){
         if((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-')out+=wchar_t(c);
@@ -70,9 +68,9 @@ RegistryFacts objectFacts(const MapSubject& s,Load get){
     if(!prop.empty() && (code.empty() || code.size()>16 ||
         code.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-")!=wstring::npos))return out;
     const wstring lang=locales[size_t(s.language)].code;
-    auto start=GetTickCount64();
+    auto start=defaultNowMs();
     auto fetch=[&](const wstring& query){
-        if(out.retry || GetTickCount64()-start>4500)return J{};
+        if(out.retry || defaultNowMs()-start>4500)return J{};
         wstring path=L"/w/api.php?format=json&"+query;
         return json(get==downloadFeed?wikiData(path,out.retry):get(L"www.wikidata.org",path));
     };

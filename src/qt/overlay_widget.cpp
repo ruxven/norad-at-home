@@ -69,8 +69,8 @@ PanelText describePanel(const Panel& panel, const Model& model, const Config& co
     PanelText out;
     if (panel.focus == Count || panel.focus >= EndMetric) {
         out.title = QStringLiteral("NORAD@home");
-        out.headline = translated(config, L"Qt shell");
-        out.caption = translated(config, L"M2 placeholder");
+        out.headline = translated(config, L"Standby");
+        out.caption = translated(config, L"Waiting for readings");
         return out;
     }
     out.title = translated(config, readingName(panel.focus));
@@ -111,16 +111,6 @@ PanelText describePanel(const Panel& panel, const Model& model, const Config& co
     }
     out.headline = status && *status ? translated(config, status) : translated(config, L"N/A");
     out.caption = translated(config, L"Waiting for readings");
-    if (panel.focus == Weather || panel.focus == Weekly) {
-        out.caption = translated(config, L"Feed arrives in M4");
-    } else if (panel.focus == Cpu || panel.focus == Ram || panel.focus == Disk ||
-               panel.focus == Gpu || panel.focus == Battery || panel.focus == Processes ||
-               panel.focus == Audio || panel.focus == Idle || panel.focus == Rx || panel.focus == Tx ||
-               panel.focus == Uptime || panel.focus == LocalDate || panel.focus == Clock ||
-               panel.focus == Temperatures || panel.focus == Fans || panel.focus == Adapter ||
-               panel.focus == SystemInfo) {
-        out.caption = translated(config, L"System provider arrives in M4");
-    }
     return out;
 }
 

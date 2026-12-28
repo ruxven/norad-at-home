@@ -576,6 +576,11 @@ bool testShellWeatherFetchAndCache() {
     const auto root = tempRoot("weather");
     const auto profile = root / "weather-profile.json";
     Config seed;
+    // Keep the fake client isolated to the weather request; the other feeds
+    // share the process-wide HttpClient and are exercised by live tests.
+    seed.setAllReadings(false);
+    seed.setReading(Weather, true);
+    seed.setReading(Weekly, true);
     seed.fahrenheit = false;
     seed.place = Place{L"Tokyo", 35.6895, 139.6917, L", JP"};
     CHECK(seed.wantsWeather());

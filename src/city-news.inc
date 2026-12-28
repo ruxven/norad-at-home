@@ -8,9 +8,7 @@ struct Area {
     bool smallTown=false;
 };
 wstring escape(const wstring& s){
-    auto bytes=WideCharToMultiByte(CP_UTF8,0,s.data(),int(s.size()),nullptr,0,nullptr,nullptr);
-    string data(bytes,0);
-    WideCharToMultiByte(CP_UTF8,0,s.data(),int(s.size()),data.data(),bytes,nullptr,nullptr);
+    string data=utf8FromWide(s);
     wstring encoded;
     for(unsigned char ch:data){
         if((ch>='A' && ch<='Z') || (ch>='a' && ch<='z') || (ch>='0' && ch<='9'))encoded+=ch;
@@ -60,7 +58,7 @@ vector<Area> nearby(const Config& c){
         auto state=last?p.region.substr(2,last-2):wstring();
         auto name=search::cityQuery(p.name);
         if(country.size()!=2 || country.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZ")!=wstring::npos ||
-           name.empty() || name.find(L',')!=wstring::npos || !IsCharAlphaW(name.front()))return;
+           name.empty() || name.find(L',')!=wstring::npos || !isAlphaW(name.front()))return;
         if(!state.empty() && search::cityQuery(state)!=state)state.clear();
         auto query=name+L"\" \""+(state.empty()?country:state);
         areas.push_back({p,{country,state,L"",false},query,true});
@@ -154,14 +152,14 @@ bool located(const wstring& title,const wstring& original,const Area& a){
         if(contains(title,{L"VS",L"VERSUS",L"DEFEATS",L"BEATS"}))return false;
         // "near <town>, <different city>" can refer to a street in that
         // other city. Keep a state, postal abbreviation or ordinary clause.
-        auto upper=[](wstring s){CharUpperBuffW(s.data(),DWORD(s.size()));return s;};
+        auto upper=[](wstring s){upperInPlace(s);return s;};
         auto text=upper(original);
         auto pos=text.find(upper(a.city.name)+L", ");
         if(pos!=wstring::npos){
             size_t start=pos+a.city.name.size()+2;
             auto end=text.find_first_of(L" ,:.;!?",start);
             auto word=original.substr(start,end-start);
-            if(word.size()>2 && IsCharUpperW(word.front()) &&
+            if(word.size()>2 && isUpperW(word.front()) &&
                (a.edition.state.empty() || text.compare(start,a.edition.state.size(),upper(a.edition.state))!=0))
                 return false;
         }

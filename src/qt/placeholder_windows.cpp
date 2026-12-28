@@ -31,7 +31,8 @@ MapPlaceholder::MapPlaceholder(QWidget* parent) : PlaceholderDialog(parent) {
     layout->addWidget(title);
 
     auto* note = new QLabel(
-        QStringLiteral("Qt shell placeholder. The full map and live readings arrive in M3/M4.\n"
+        QStringLiteral("Map placeholder. Live readings are refreshing from the Qt shell feeds;\n"
+                       "the full interactive map arrives in a later milestone.\n"
                        "Use Widget mode to switch back to the click-through desktop HUD overlay."),
         this);
     note->setWordWrap(true);
@@ -84,8 +85,9 @@ SettingsPlaceholder::SettingsPlaceholder(QWidget* parent) : PlaceholderDialog(pa
     layout->addWidget(title);
 
     auto* note = new QLabel(
-        QStringLiteral("Qt shell placeholder. The full General / Readings / Widget / Screen Saver settings\n"
-                       "dialog arrives in M5. The M2 shell already saves and restores the existing profile."),
+        QStringLiteral("Qt shell placeholder. Live system readings and feeds are active;\n"
+                       "the full General / Readings / Widget / Screen Saver settings\n"
+                       "dialog arrives in M5. The shell already saves and restores the existing profile."),
         this);
     note->setWordWrap(true);
     layout->addWidget(note);

@@ -1233,7 +1233,7 @@ struct StartupShortcut {
     bool setEnabled(bool enable) const;
 };
 struct Settings;
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(NORAD_NEUTRAL_HTTP)
 struct Settings {
     HWND owner=nullptr, window=nullptr;
     Config* cfg=nullptr;
@@ -1274,6 +1274,15 @@ struct Settings {
     void open(HWND parent,Config& settings,bool show=true,HWND dialogOwner=nullptr);
     void updateStatus(wstring text);
     void found(Report result);
+};
+#else
+// Neutral/Qt shell settings state. The M5 settings UI will grow this; for now it
+// carries the report notices Instruments::update publishes.
+struct Settings {
+    std::array<wstring,EndMetric> reports;
+    void updateReports(const std::array<wstring,EndMetric>& values,bool){
+        reports=values;
+    }
 };
 #endif
 } // namespace hud

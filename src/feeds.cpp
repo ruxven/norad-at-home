@@ -3,12 +3,14 @@
 #include <cstring>
 #include <picojson.h>
 #include <sstream>
-#include <objidl.h>
-#include <gdiplus.h>
-#include <shlwapi.h>
-#include <xmllite.h>
-#include <elscore.h>
-#include <elssrvc.h>
+#include "platform/compression.hpp"
+#include "platform/files.hpp"
+#include "platform/png.hpp"
+#include "platform/resources.hpp"
+#include "platform/strings.hpp"
+#include "platform/text.hpp"
+#include "platform/time.hpp"
+#include "platform/xml.hpp"
 #include <set>
 #include <mutex>
 namespace hud {
@@ -43,11 +45,11 @@ wstring reportText(const J& o,const char* key,size_t limit=1200){
     if(!v.is<string>())return {};
     auto& s=v.get<string>();
     if(s.empty() || s.size()>65536)return {};
-    wstring text(s.size(),L'\0');
-    int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),int(s.size()),text.data(),int(text.size()));
-    text.resize(n);
+    wstring text=wideFromUtf8(s);
     if(text.size()>limit){
-        text.resize(limit);if(IS_HIGH_SURROGATE(text.back()))text.pop_back();text+=L"…";
+        text.resize(limit);
+        if(sizeof(wchar_t)==2 && text.back()>=0xd800 && text.back()<=0xdbff)text.pop_back();
+        text+=L"…";
     }
     for(auto& ch:text)if(ch<32)ch=L' ';
     return text;
@@ -70,8 +72,12 @@ Tick iso(wstring s){
     if(s.size()==16)s+=L":00";
     if(s.size()==19)s+=L"Z";
     if(s.size()>=25 && (s[19]=='-'||s[19]=='+')){
-        int hh=0,mm=0;
-        if(swscanf(s.c_str()+20,L"%d:%d",&hh,&mm)!=2||hh<0||hh>23||mm<0||mm>59)return 0;
+        auto zone=s.substr(20);
+        auto colon=zone.find(L':');
+        if(colon==wstring::npos || colon==0 || colon>2 || zone.size()-colon-1!=2)return 0;
+        auto dec=[](const wstring& part){int v=0;for(wchar_t ch:part){if(ch<L'0'||ch>L'9')return -1;v=v*10+int(ch-L'0');}return v;};
+        int hh=dec(zone.substr(0,colon)),mm=dec(zone.substr(colon+1));
+        if(hh<0||hh>23||mm<0||mm>59)return 0;
         auto t=parseLaunchTime(s.substr(0,19)+L"Z");
         return t?t+(s[19]=='-'?1:-1)*(hh*3600+mm*60):0;
     }
@@ -326,7 +332,7 @@ bool validIncident(const wstring& id){
     if(id.size()!=38 || id.front()!=L'{' || id.back()!=L'}')return false;
     for(int i=1;i<37;++i){
         if(i==9 || i==14 || i==19 || i==24){if(id[i]!=L'-')return false;}
-        else if(!iswxdigit(id[i]))return false;
+        else if(!isHexW(id[i]))return false;
     }
     return true;
 }
@@ -355,7 +361,7 @@ void wildfires(Series& out,Load get,const Place& p,Tick utc,MapArea capacity){
         pt.name=str(a,"IncidentName");
         auto id=str(a,"IrwinID");
         if(validIncident(id)){
-            CharUpperBuffW(id.data(),DWORD(id.size()));pt.incidentId=std::move(id);
+            upperInPlace(id);pt.incidentId=std::move(id);
         }
         auto state=str(a,"POOState");
         pt.subtitle=L"NIFC";
@@ -485,24 +491,8 @@ void air(Series& out,Load get,const Place& p,Tick utc){
     }
 }
 vector<uint32_t> pixels(const string& body){
-    static const unsigned char header[]={137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,1,0,0,0,1,0};
-    if(body.size()<33 || body.size()>1024*1024 || memcmp(body.data(),header,sizeof(header)))return {};
-    auto* stream=SHCreateMemStream(reinterpret_cast<const BYTE*>(body.data()),UINT(body.size()));
-    if(!stream)return {};
-    vector<uint32_t> rgba;
-    {
-        Gdiplus::Bitmap bmp(stream);
-        Gdiplus::Rect area(0,0,256,256);
-        Gdiplus::BitmapData data{};
-        if(bmp.GetWidth()==256 && bmp.GetHeight()==256 &&
-            bmp.LockBits(&area,Gdiplus::ImageLockModeRead,PixelFormat32bppPARGB,&data)==Gdiplus::Ok){
-            rgba.resize(256*256);
-            for(int y=0;y<256;++y)memcpy(rgba.data()+256*y,static_cast<BYTE*>(data.Scan0)+y*data.Stride,1024);
-            bmp.UnlockBits(&data);
-        }
-    }
-    stream->Release();
-    return rgba;
+    if(body.size()<33 || body.size()>1024*1024)return {};
+    return decodePngRgba(body,256,256);
 }
 void radar(Series& out,Load get,const Place& p,Tick utc){
     if(std::abs(p.lat)>83)return;
@@ -590,8 +580,7 @@ void tides(Series& out,Load get,const Place& p,Tick utc){
         if(miles<best){id=fromBytes(a[2]);name=fromBytes(a[3]);best=miles;}
     }
     if(id.empty())return;
-    Tick time=utc*10000000;FILETIME ft{DWORD(time),DWORD(time>>32)};SYSTEMTIME d{};
-    FileTimeToSystemTime(&ft,&d);
+    auto d=calendarFromFileTimeSeconds(utc);
     auto query=[&](const wchar_t* interval){
         auto path=format(L"/api/prod/datagetter?product=predictions&begin_date=%04d%02d%02d%%20%02d:00&range=48&datum=MLLW&station=",
                         d.wYear,d.wMonth,d.wDay,d.wHour)+id+L"&time_zone=gmt&units=english&interval="+interval+L"&format=json";
@@ -784,8 +773,14 @@ void worldFlights(Series& out,Load get){
     if(pos==string::npos)return;
     auto counts=between(string_view(html).substr(pos),"<dd>","</dd>");
     auto dot=counts.find("·");if(dot==string::npos)return;
+    auto parseUnsigned=[](const char* text,size_t n,unsigned& value){
+        size_t i=0;while(i<n && (text[i]==' '||text[i]=='\t'))++i;
+        if(i==n)return false;unsigned long long v=0;size_t digits=0;
+        for(;i<n && text[i]>='0' && text[i]<='9';++i){v=v*10+unsigned(text[i]-'0');if(++digits>9)return false;}
+        if(!digits || v>1000000000ULL)return false;value=unsigned(v);return true;
+    };
     unsigned all=0,ground=0;
-    if(sscanf(counts.c_str(),"%u",&all)!=1 || sscanf(counts.c_str()+dot+2,"%u",&ground)!=1 ||
+    if(!parseUnsigned(counts.c_str(),dot,all) || !parseUnsigned(counts.c_str()+dot+2,counts.size()-dot-2,ground) ||
        all<ground || all>1000000)return;
     auto& v=out[TotalPlanes];v.headline=std::to_wstring(all);v.unit=L"ADS-B";v.caption=L"adsb.lol";
     v.add(L"GROUND",digits(ground));v.add(L"AIRBORNE",digits(all-ground));
@@ -821,8 +816,8 @@ void cables(Series& out,Load get,const Place& p,MapArea capacity){
             for(auto& xy:arr(line)){
                 double lat=val(nth(xy,1)),lon=val(nth(xy,0));
                 if(!(std::abs(lat)<=90 && std::abs(lon)<=180))continue;
-                POINT point{LONG(round(lon*10)),LONG(round(lat*10))};
-                if(!path.empty() && abs(point.x-path.back().x)<12 && abs(point.y-path.back().y)<12)continue;
+                POINT point{static_cast<long>(std::llround(lon*10)),static_cast<long>(std::llround(lat*10))};
+                if(!path.empty() && std::labs(point.x-path.back().x)<12 && std::labs(point.y-path.back().y)<12)continue;
                 path.push_back(point);
                 double miles=distanceMiles(p.lat,p.lon,lat,lon);
                 if(miles<best){pt.lat=lat;pt.lon=lon;best=miles;}
@@ -1134,7 +1129,7 @@ RegionalLayers fetchLayers(RegionalLayers current,const Place& place,Tick utc,bo
     size_t budget=36000;
     for(auto& feature:arr(at(root,"features"))){
         auto& attr=at(feature,"attributes");
-        auto id=str(attr,"attr_IrwinID");CharUpperBuffW(id.data(),DWORD(id.size()));
+        auto id=str(attr,"attr_IrwinID");upperInPlace(id);
         Tick stamp=epoch(num(attr,"poly_DateCurrent")/1000);
         if(!requested.count(id) || !recent(stamp,utc,14*86400))continue;
         auto& boundary=(*polygons)[id];
@@ -1269,9 +1264,9 @@ Series getViews(Metric id,const Config& c,Tick utc,Load get){
     case Aprs:{
         if(!c.on(Aprs))break;
         auto path=telemetryPath();
-        if(get==downloadFeed && GetFileAttributesW((path+L"aprs-call.txt").c_str())!=INVALID_FILE_ATTRIBUTES)
+        if(get==downloadFeed && fileExists(path+L"aprs-call.txt"))
             out[Aprs]=readAprs(c,utc);
-        else if(get!=downloadFeed || GetFileAttributesW((path+L"aprs.csv").c_str())==INVALID_FILE_ATTRIBUTES)
+        else if(get!=downloadFeed || !fileExists(path+L"aprs.csv"))
             out[Aprs]=publicAprs(p,utc,get,c.extraCapacity());
         break;
     }

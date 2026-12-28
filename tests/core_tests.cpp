@@ -6,11 +6,15 @@
 #include "parsers.hpp"
 #include "json_util.hpp"
 #include "platform/platform.hpp"
+#include "platform/png.hpp"
+#include "platform/resources.hpp"
 #include "platform/strings.hpp"
 #include "platform/time.hpp"
+#include "platform/xml.hpp"
 #include "crew-orbits.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -18,6 +22,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace hud;
@@ -1842,6 +1847,125 @@ bool testM4aHttpTransport(){
     return true;
 }
 
+bool testM4PlatformFeedsAndProviders(){
+    // Bundled resources and portable parsers/decoders used by the neutral feeds.
+    const auto world=resourceData(3);
+    CHECK(world.size()>4 && world.compare(0,4,"HUD1")==0);
+    CHECK(resourceData(999).empty());
+    const auto airports=tile('a');
+    CHECK(!airports.empty() && airports.find('\t')!=std::string::npos);
+
+    auto xml=parseXml("<rss><channel><item><title>A &amp; B &#x2605;</title></item></channel></rss>");
+    CHECK(xml && xml->name==L"rss" && xml->children.size()==1);
+    CHECK(xml && xml->children[0]->name==L"channel" &&
+          xml->children[0]->children[0]->name==L"item" &&
+          xml->children[0]->children[0]->children[0]->text==L"A & B \u2605");
+
+    static const char png64[] =
+        "iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAYAAABccqhmAAACYUlEQVR42u3UIQEAAAjAMDQaTf+WUIAGTKzAxSOrB/gpRAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAMAARAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAMAARAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAMAAhAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAMAAAAMADAAwAMAAAAMADAAwAMAAAAMADAAwAMAAAAMADAAwAMAAAAMADAAwAMAAAAMADAAwAMAAAAMADAAwAMAAAAMADAAwAMAAAAMADAAwAMAAwAAAAwAMADAAwAAAAwAMADAAwAAAAwAMADAAwAAAAwAMADAAwAAAAwAMADAAwAAAAwAMADAAwAAAAwAMADAAwAAAAwAMADAAwAAAAwAMADAAwADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAAADAAwAMADAAIDLAtA8EnZ7enSuAAAAAElFTkSuQmCC";
+    auto b64=[](char ch)->int{
+        if(ch>='A'&&ch<='Z')return ch-'A';
+        if(ch>='a'&&ch<='z')return ch-'a'+26;
+        if(ch>='0'&&ch<='9')return ch-'0'+52;
+        return ch=='/'?63:ch=='+'?62:-1;
+    };
+    std::string png;
+    int acc=0,bits=0;
+    for(const char* p=png64;*p && *p!='=';++p){
+        int v=b64(*p);
+        if(v<0)continue;
+        acc=(acc<<6)|v;bits+=6;
+        if(bits>=8){bits-=8;png.push_back(char((acc>>bits)&0xff));}
+    }
+    auto rgba=decodePngRgba(png,256,256);
+    CHECK(rgba.size()==256u*256u && rgba[0]==0xFF1E140Au);
+
+    const Tick now=utcSeconds();
+    FakeHttpClient fake;
+    setHttpClient(&fake);
+    {
+        Config newsConfig;
+        newsConfig.setAllReadings(false);
+        newsConfig.setReading(GoogleNews,true);
+        newsConfig.place=Place{L"Tokyo",35.6895,139.6917,L", JP"};
+        newsConfig.language=Language::English;
+        newsConfig.sparseNews=false;
+        auto day=calendarFromFileTimeSeconds(now);
+        static const wchar_t* months[]={L"Jan",L"Feb",L"Mar",L"Apr",L"May",L"Jun",
+                                        L"Jul",L"Aug",L"Sep",L"Oct",L"Nov",L"Dec"};
+        auto rss=std::string("<rss version=\"2.0\"><channel><title>Test</title><item>")
+            +"<title>Tokyo storm warning issued - Example News</title>"
+            +"<link>https://news.google.com/rss/articles/CBMi123</link>"
+            +"<pubDate>Mon, "+json::utf8(format(L"%02d %ls %04d %02d:%02d:%02d GMT",
+                day.wDay,months[std::clamp(int(day.wMonth),1,12)-1],day.wYear,
+                day.wHour,day.wMinute,day.wSecond))+"</pubDate>"
+            +"<source url=\"https://example.com\">Example News</source>"
+            +"<description>Warning in Tokyo.</description></item></channel></rss>";
+        fake.replies.push_back(HttpResponse{200,rss,{}, {}, 0});
+        auto views=getViews(GoogleNews,newsConfig,now,downloadFeed);
+        CHECK(views.count(GoogleNews) && !views[GoogleNews].points.empty());
+        CHECK(views[GoogleNews].points.front().name.find(L"Tokyo storm warning")!=wstring::npos);
+    }
+    {
+        Config radarConfig;
+        radarConfig.setAllReadings(false);
+        radarConfig.setReading(Radar,true);
+        radarConfig.place=Place{L"Tokyo",35.6895,139.6917,L", JP"};
+        auto stamp=(long long)(now-unixBase)-120;
+        fake.replies.push_back(HttpResponse{200,std::string("{\"radar\":{\"past\":[{\"time\":")
+            +std::to_string((long long)stamp)+",\"path\":\"/v2/radar/abc123\"}]}}",{}, {}, 0});
+        fake.replies.push_back(HttpResponse{200,png,{}, {}, 0});
+        auto views=getViews(Radar,radarConfig,now,downloadFeed);
+        CHECK(views.count(Radar) && views[Radar].frames.size()==1);
+        CHECK(views[Radar].frames[0].size()==256u*256u);
+        CHECK(views[Radar].frames[0][0]==0xFF1E140Au);
+    }
+    {
+        auto ms=(long long)(now-unixBase)*1000;
+        std::string body="<dsn><timestamp>"+std::to_string(ms)+
+            "</timestamp><station friendlyName=\"Goldstone\"/><dish name=\"DSS-14\""
+            " azimuthAngle=\"120\" elevationAngle=\"45\" activity=\"Telemetry\">"
+            "<downSignal active=\"true\" signalType=\"data\" spacecraft=\"Voyager 1\""
+            " band=\"X\" dataRate=\"1000\" power=\"-120\"/></dish></dsn>";
+        auto card=readDsn(body,now);
+        CHECK(card.links.size()==1 && card.links[0].station==L"Goldstone" &&
+              card.links[0].craft==L"Voyager 1" && card.links[0].receiving);
+    }
+
+    {
+        Config local;
+        local.setAllReadings(false);
+        local.setReading(Spectrum,true);
+        LocalReader reader;
+        auto views=reader.read(local,now,Spectrum,nullptr);
+        CHECK(views.count(Spectrum) && views[Spectrum].headline==L"N/A");
+        CHECK(views[Spectrum].legend==L"UNAVAILABLE");
+    }
+
+    auto summary=querySystemSummary(L"");
+    CHECK(!summary.rows.empty());
+    CHECK(std::any_of(summary.rows.begin(),summary.rows.end(),[](const auto& row){
+        return row.key==L"OS" && !row.value.empty();
+    }));
+    Sampler sampler;
+    const unsigned mask=bit(Cpu)|bit(Ram)|bit(Disk)|bit(Processes)|bit(SystemInfo)|
+        bit(Uptime)|bit(Adapter)|bit(Temperatures)|bit(Fans)|bit(Gpu);
+    auto first=sampler.poll(mask,L"",false,false);
+    (void)first;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    auto second=sampler.poll(mask,L"",false,false);
+    CHECK(second[Ram].unit==L"%" && second[Ram].digits!=L"N/A" && !second[Ram].digits.empty());
+    CHECK(second[Disk].digits!=L"N/A" && !second[Disk].digits.empty());
+    CHECK(second[Processes].digits!=L"N/A" && !second[Processes].digits.empty());
+    CHECK(second[Uptime].digits!=L"N/A" && !second[Uptime].digits.empty());
+    CHECK(second[Cpu].digits!=L"N/A" && !second[Cpu].digits.empty());
+    CHECK(second.adapter.localIp.empty() || !second.adapter.name.empty());
+    // Every populated temperature/fan sensor must be a real reading, never 0°C.
+    for(const auto& sensor:second.cooling.temps) CHECK(sensor.value>0);
+    setHttpClient(nullptr);
+    return true;
+}
+
 } // namespace
 
 int main(){
@@ -1865,6 +1989,7 @@ int main(){
         {"preferences_migration_and_dirs",testPreferencesMigrationPure},
         {"m4a_parsing_cache_and_paths",testM4aParsingCacheAndPaths},
         {"m4a_http_transport",testM4aHttpTransport},
+        {"m4_platform_feeds_and_providers",testM4PlatformFeedsAndProviders},
     };
     int failed=0;
     for(const auto& c:cases){

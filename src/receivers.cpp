@@ -1,45 +1,96 @@
 #include "instruments.hpp"
+#ifdef _WIN32
 #include <ws2tcpip.h>
+#else
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+#include "platform/strings.hpp"
+#include "platform/text.hpp"
 #include <fstream>
 #include <filesystem>
 #include <sstream>
 namespace hud {
 namespace {
+#ifdef _WIN32
+using SocketHandle=SOCKET;
+constexpr SocketHandle noSocket=INVALID_SOCKET;
+using PollFd=WSAPOLLFD;
+#else
+using SocketHandle=int;
+constexpr SocketHandle noSocket=-1;
+using PollFd=pollfd;
+#endif
 struct Network {
+#ifdef _WIN32
     WSADATA wsa{};
     bool ok=WSAStartup(MAKEWORD(2,2),&wsa)==0;
     ~Network(){if(ok)WSACleanup();}
+#else
+    bool ok=true;
+#endif
 };
 struct Session {
     Network net;
-    SOCKET s=INVALID_SOCKET;
-    ~Session(){if(s!=INVALID_SOCKET)closesocket(s);}
+    SocketHandle s=noSocket;
+    ~Session(){
+#ifdef _WIN32
+        if(s!=noSocket)closesocket(s);
+#else
+        if(s!=noSocket)::close(s);
+#endif
+    }
     bool open(const char* host,const char* port,int wait){
         if(!net.ok)return false;
         addrinfo hints{},*records=nullptr;hints.ai_family=AF_INET;hints.ai_socktype=SOCK_STREAM;
         if(getaddrinfo(host,port,&hints,&records)||!records)return false;
         s=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
+#ifdef _WIN32
         u_long mode=1;
-        bool ready=s!=INVALID_SOCKET && !ioctlsocket(s,FIONBIO,&mode);
+        bool ready=s!=noSocket && !ioctlsocket(s,FIONBIO,&mode);
         if(ready && connect(s,records->ai_addr,int(records->ai_addrlen))==SOCKET_ERROR){
             WSAPOLLFD poll{s,POLLWRNORM,0};
             ready=WSAGetLastError()==WSAEWOULDBLOCK && WSAPoll(&poll,1,wait)>0 &&
                   (poll.revents&POLLWRNORM) && !(poll.revents&(POLLERR|POLLHUP));
         }
+#else
+        bool ready=s!=noSocket;
+        if(ready){
+            int flags=fcntl(s,F_GETFL,0);fcntl(s,F_SETFL,flags|O_NONBLOCK);
+            if(connect(s,records->ai_addr,records->ai_addrlen)!=0){
+                pollfd p{s,POLLOUT,0};
+                ready=errno==EINPROGRESS && poll(&p,1,wait)>0 && (p.revents&POLLOUT) && !(p.revents&(POLLERR|POLLHUP));
+            }
+        }
+#endif
         freeaddrinfo(records);return ready;
     }
     string read(const string& request,int ms,const char* end=nullptr){
-        if(send(s,request.c_str(),int(request.size()),0)!=int(request.size()))return {};
-        Tick stop=GetTickCount64()+ms;
+#ifdef _WIN32
+        int sent=send(s,request.c_str(),int(request.size()),0);
+#else
+        ssize_t sent=::send(s,request.c_str(),request.size(),MSG_NOSIGNAL);
+#endif
+        if(sent!=int(request.size()))return {};
+        Tick stop=defaultNowMs()+ms;
         string body;char block[2048];
         while(body.size()<128*1024){
-            Tick now=GetTickCount64();
+            Tick now=defaultNowMs();
             if(now>=stop)break;
+#ifdef _WIN32
             WSAPOLLFD poll{s,POLLRDNORM,0};
             if(WSAPoll(&poll,1,int(stop-now))<=0)break;
             int n=recv(s,block,sizeof(block),0);
+#else
+            pollfd poll{s,POLLIN,0};
+            if(::poll(&poll,1,int(stop-now))<=0)break;
+            ssize_t n=::recv(s,block,sizeof(block),0);
+#endif
             if(n<=0)break;
-            body.append(block,n);
+            body.append(block,size_t(n));
             if(end && body.find(end)!=string::npos)break;
         }
         return body;
@@ -81,9 +132,7 @@ wstring aprsText(string_view bytes){
     // Do not pass packet text through the short-label decoder (320 bytes).
     // A complete APRS-IS line is at most 512 bytes. Allow longer local notes.
     if(bytes.empty() || bytes.size()>4096)return {};
-    wstring text(bytes.size(),L' ');
-    int n=MultiByteToWideChar(CP_UTF8,0,bytes.data(),int(bytes.size()),text.data(),int(text.size()));
-    text.resize(n);
+    wstring text=wideFromUtf8(string(bytes));
     for(auto& ch:text)if(ch<32 || ch==127)ch=L' ';
     return text;
 }
@@ -102,7 +151,7 @@ static vector<wstring> noteLines(const wstring& text,int columns){
             if(ch==L' ')space=i+1;
             ++i;
 #if WCHAR_MAX <= 0xffff
-            if(IS_HIGH_SURROGATE(ch) && i<text.size() && IS_LOW_SURROGATE(text[i]))++i;
+            if(isHighSurrogate(ch) && i<text.size() && text[i]>=0xdc00 && text[i]<=0xdfff)++i;
 #endif
         }
         if(i<text.size() && text[i]!=L' ' && space>start)i=space;

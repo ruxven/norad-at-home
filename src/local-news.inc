@@ -24,14 +24,13 @@ struct Item {
     wstring title,link,published,description,publisher,language;
     vector<wstring> tags;
 };
-struct Release {void operator()(IUnknown* o)const{o->Release();}};
 wstring plain(wstring s){
     // XmlLite already decodes XML entities. Some CDATA snippets still have
     // HTML tags and escaped punctuation. Keep plain text only.
     size_t n=0;bool tag=false;
     for(auto ch:s){
         if(ch==L'<')tag=true;
-        if(!tag)s[n++]=iswspace(ch)?L' ':ch;
+        if(!tag)s[n++]=isSpaceW(ch)?L' ':ch;
         if(ch==L'>'){tag=false;s[n++]=L' ';}
     }
     s.resize(n);
@@ -39,76 +38,73 @@ wstring plain(wstring s){
     auto first=s.find_first_not_of(L' ');
     if(first==wstring::npos)return {};
     s=s.substr(first,s.find_last_not_of(L' ')-first+1);
-    for(auto [key,value]:{std::pair{L"&amp;",L"&"},{L"&#8217;",L"’"},{L"&#039;",L"'"},{L"&quot;",L"\""},{L"&nbsp;",L" "}}){
-        for(auto at=s.find(key);at!=wstring::npos;at=s.find(key,at+1))s.replace(at,wcslen(key),value);
+    for(auto [key,value]:{std::pair<std::wstring,std::wstring>{L"&amp;",L"&"},{L"&#8217;",L"’"},{L"&#039;",L"'"},{L"&quot;",L"\""},{L"&nbsp;",L" "}}){
+        for(auto at=s.find(key);at!=wstring::npos;at=s.find(key,at+1))s.replace(at,key.size(),value);
     }
     return s;
 }
 Tick published(const wstring& date){
     // RFC 822. Respect explicit offsets including Japan Standard Time.
-    auto d=date.find(L',');
-    if(d==wstring::npos)return 0;
-    int day,year,h,m,s;wchar_t month[4]{},zone[8]{};
-    if(swscanf(date.c_str()+d+1,L"%d %3ls %d %d:%d:%d %7ls",&day,month,&year,&h,&m,&s,zone)!=7)return 0;
+    auto comma=date.find(L',');
+    if(comma==wstring::npos)return 0;
+    std::wistringstream in(date.substr(comma+1));
+    int day=0,year=0,h=0,m=0,sec=0;wstring month,zone;
+    wchar_t dash=0;
+    if(!(in>>day>>month>>year>>h))return 0;
+    if(!(in.get(dash)) || dash!=L':')return 0;
+    if(!(in>>m))return 0;
+    if(!(in.get(dash)) || dash!=L':')return 0;
+    if(!(in>>sec>>zone))return 0;
     wstring suffix=L"Z";
-    if(wcscmp(zone,L"GMT") && wcscmp(zone,L"UTC")){
-        if(wcslen(zone)!=5 || (*zone!=L'+' && *zone!=L'-') || wcsspn(zone+1,L"0123456789")!=4)return 0;
-        suffix=wstring(zone,3)+L":"+wstring(zone+3);
+    if(zone!=L"GMT" && zone!=L"UTC"){
+        if(zone.size()!=5 || (zone[0]!=L'+' && zone[0]!=L'-') ||
+           zone.find_first_not_of(L"0123456789",1)!=wstring::npos)return 0;
+        suffix=zone.substr(0,3)+L":"+zone.substr(3);
     }
-    auto i=std::wstring_view(L"JanFebMarAprMayJunJulAugSepOctNovDec").find(month);
-    if(i==std::wstring_view::npos || i%3 || year<2000 || year>2200)return 0;
-    return iso(format(L"%04d-%02d-%02dT%02d:%02d:%02d",year,int(i/3)+1,day,h,m,s)+suffix);
+    wstring lower=month;lowerInPlace(lower);
+    static const wchar_t* names[]={L"jan",L"feb",L"mar",L"apr",L"may",L"jun",
+                                   L"jul",L"aug",L"sep",L"oct",L"nov",L"dec"};
+    int mon=-1;
+    for(int i=0;i<12;++i)if(lower.size()>=3 && lower.compare(0,3,names[i])==0){mon=i+1;break;}
+    if(mon<0 || year<2000 || year>2200)return 0;
+    return iso(format(L"%04d-%02d-%02dT%02d:%02d:%02d",year,mon,day,h,m,sec)+suffix);
 }
 vector<Item> parse(const string& xml){
     if(xml.empty() || xml.size()>1024*1024)return {};
-    std::unique_ptr<IStream,Release> input(SHCreateMemStream(
-        reinterpret_cast<const BYTE*>(xml.data()),UINT(xml.size())));
-    IXmlReader* raw=nullptr;
-    if(!input || FAILED(CreateXmlReader(__uuidof(IXmlReader),reinterpret_cast<void**>(&raw),nullptr)))return {};
-    std::unique_ptr<IXmlReader,Release> reader(raw);
-    if(FAILED(reader->SetProperty(XmlReaderProperty_DtdProcessing,DtdProcessing_Prohibit)) ||
-       FAILED(reader->SetProperty(XmlReaderProperty_MaxElementDepth,24)) ||
-       FAILED(reader->SetInput(input.get())))return {};
+    auto root=parseXml(xml);
+    if(!root)return {};
     vector<Item> items;
-    Item current;wstring field,body;bool inItem=false;
-    XmlNodeType node;
-    while(reader->Read(&node)==S_OK && items.size()<120){
-        UINT depth=0;reader->GetDepth(&depth);
-        // XmlLite counts the element itself on the closing tag.
-        if(node==XmlNodeType_EndElement && depth)--depth;
-        const wchar_t* value=nullptr;UINT count=0;
-        if(node==XmlNodeType_Element || node==XmlNodeType_EndElement){
-            if(reader->GetQualifiedName(&value,&count)!=S_OK)continue;
-            std::wstring_view key(value,count);
-            if(depth==2 && key==L"item"){
-                if(node==XmlNodeType_Element){current={};inItem=!reader->IsEmptyElement();}
-                else if(inItem){
-                    if(newsLanguage::tag(current.language)!=newsLanguage::Match::Other)
-                        items.push_back(std::move(current));
-                    inItem=false;
-                }
-            }else if(inItem && depth==3){
-                if(node==XmlNodeType_Element){
-                    field.clear();body.clear();
-                    if(!reader->IsEmptyElement() && (key==L"title" || key==L"link" || key==L"pubDate" ||
-                       key==L"description" || key==L"source" || key==L"category" || key==L"language"))field=key;
-                }else if(!field.empty()){
-                    auto s=plain(std::move(body));
-                    if(field==L"title")current.title=clean(s,220);
-                    else if(field==L"link")current.link=s;
-                    else if(field==L"pubDate")current.published=s;
-                    else if(field==L"source")current.publisher=clean(s,90);
-                    else if(field==L"language")current.language=s;
-                    else if(field==L"description")current.description=clean(s,220);
-                    else if(current.tags.size()<24)current.tags.push_back(words(s));
-                    field.clear();
-                }
-            }
-        }else if(!field.empty() && depth==4 && (node==XmlNodeType_Text || node==XmlNodeType_CDATA) &&
-                 reader->GetValue(&value,&count)==S_OK && body.size()<4096){
-            body.append(value,std::min<size_t>(count,4096-body.size()));
+        auto processItem=[&](const XmlNode& item){
+        if(items.size()>=120)return;
+        Item current;
+        auto textOf=[](const XmlNode& node){
+            wstring value=node.text;
+            for(auto& child:node.children)value+=child->text;
+            return value;
+        };
+        for(auto& childPtr:item.children){
+            const auto& child=*childPtr;
+            const auto& key=child.name;
+            auto raw=textOf(child);
+            auto text=plain(raw);
+            if(key==L"title")current.title=clean(text,220);
+            else if(key==L"link")current.link=text;
+            else if(key==L"pubDate")current.published=text;
+            else if(key==L"source")current.publisher=clean(text,90);
+            else if(key==L"language")current.language=text;
+            else if(key==L"description")current.description=clean(text,220);
+            else if(key==L"category" && current.tags.size()<24)current.tags.push_back(words(text));
         }
-    }
+        if(newsLanguage::tag(current.language)!=newsLanguage::Match::Other)
+            items.push_back(std::move(current));
+    };
+    std::function<void(const XmlNode&,int)> walk=[&](const XmlNode& node,int depth){
+        if(depth>24 || items.size()>=120)return;
+        if(node.name==L"item" && node.children.size() && depth>=2){processItem(node);return;}
+        for(auto& child:node.children)walk(*child,depth+1);
+    };
+    // Process items in document order, regardless of RSS/Atom wrapper depth.
+    walk(*root,0);
     return items;
 }
 

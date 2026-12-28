@@ -42,6 +42,12 @@ Rect toRect(const QRect& r) {
     return out;
 }
 
+template<class T>
+bool readyFuture(std::future<T>& future) {
+    return future.valid() &&
+           future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+}
+
 QString aboutCredits(const Config& config) {
     QString text;
     text += QStringLiteral("NORAD@home   /   1.30.0   /   ZIPFX\n");
@@ -109,8 +115,15 @@ bool ShellController::initialize(const QString& configPath, bool explicitConfig)
                 (slash == wstring::npos || dot > slash);
             const auto prefix = hasExtension ? profile.substr(0, dot) : profile;
             weatherPath_ = toQString(prefix + L".weather.json");
+            orbitPath_ = prefix + L".satellites.csv";
         } else if (const auto dir = paths()->configDir(); !dir.empty()) {
             weatherPath_ = toQString(dir + L"/norad-at-home.weather.json");
+            orbitPath_ = dir + L"/norad-at-home.satellites.csv";
+        }
+        const auto local = settingsPath(true);
+        if (!local.empty()) {
+            const auto slash = local.find_last_of(L"/\\");
+            if (slash != wstring::npos) flightLedger_ = local.substr(0, slash + 1) + L"norad-at-home.flight-budget";
         }
         weatherPlace_ = config_.place;
         weather_.load(toWString(weatherPath_), weatherPlace_, utcSeconds());
@@ -316,6 +329,177 @@ void ShellController::refreshOverlay() {
     overlay_->setPlaceholder(frame);
 }
 
+void ShellController::pollSample(const Config& active, Tick now) {
+    (void)now;
+    if (readyFuture(sampleTask_)) {
+        try {
+            latestSample_ = sampleTask_.get();
+            haveSample_ = true;
+        } catch (...) {
+            sampleTask_ = {};
+        }
+    }
+    if (!hidden_ && active.anyReading() && !sampleTask_.valid()) {
+        const unsigned mask = active.mask;
+        const wstring monitor = toWString(displayId_);
+        const bool music = active.nowPlaying;
+        sampleTask_ = std::async(std::launch::async, [this, mask, monitor, music] {
+            return sampler_.poll(mask, monitor, false, music);
+        });
+    }
+}
+
+void ShellController::updateLaunch(const Config& active, Tick now) {
+    if (readyFuture(launchTask_)) {
+        try {
+            launchTracker_.accept(launchTask_.get(), now);
+        } catch (...) {
+            launchTask_ = {};
+        }
+    }
+    if (active.launches && !launchTask_.valid() && now >= launchTracker_.refreshAt && !hidden_) {
+        launchTracker_.refreshAt = now + LaunchTracker::hour;
+        launchTask_ = std::async(std::launch::async, fetchLaunches, false);
+    }
+}
+
+void ShellController::updateTraffic(const Config& active, Tick now, Tick utc) {
+    const Place center = active.place;
+    auto& air = model_.air;
+    if (!active.browsingMap || !air.center.valid()) air.select(center, active.governmentAircraftOnly);
+    else air.select(air.center, active.governmentAircraftOnly);
+    if (readyFuture(aircraftTask_)) {
+        try {
+            auto result = aircraftTask_.get();
+            if (result.retrySeconds && !flightLedger_.empty())
+                flightAllowance(flightLedger_, utcSeconds(), result.retrySeconds);
+            if (active.browsingMap && result.ok)
+                air.select(aircraftRequest_, active.governmentAircraftOnly);
+            air.accept(std::move(result), aircraftRequest_, now);
+        } catch (...) {
+            aircraftTask_ = {};
+        }
+    }
+    const bool airWanted = active.on(Aircraft) || active.on(AirEmergency);
+    const bool full = active.browsingMap;
+    const bool airVisible = !hidden_ && (active.on(AirEmergency) || (active.on(Aircraft) &&
+        (full || board_.demand[Aircraft] || model_.layout.shows(Aircraft))));
+    if (airWanted) {
+        bool changedArea = full && !flightSweep_.matches(active) && !flightLedger_.empty() &&
+            now >= air.blockedUntil && now + FlightGrid::interval >= air.refreshAt + FlightGrid::areaPoll;
+        bool periodicAir = full && air.feed.ok && !flightLedger_.empty() && now >= air.blockedUntil &&
+            now + FlightGrid::interval >= air.refreshAt + FlightGrid::windowPoll;
+        bool widen = full && airVisible && air.matches(center) && !regionalRequest_ && air.feed.ok &&
+            air.feed.mapPlanes.size() < FlightGrid::limit && !flightLedger_.empty() &&
+            now >= air.blockedUntil && now + FlightGrid::interval >= air.refreshAt + FlightGrid::burst;
+        if (!aircraftTask_.valid() && now >= nextFlightRequest_ &&
+            (changedArea || periodicAir || widen || air.due(now, airVisible, false))) {
+            Tick wait = flightLedger_.empty() ? 0 : flightAllowance(flightLedger_, utcSeconds());
+            nextFlightRequest_ = now + wait * 1000;
+            if (!wait) {
+                int requestedDensity = full && localNewsMiles(active) > 250 ? maxDensity : active.windowDensity;
+                int reach = FlightGrid::regionalReach(requestedDensity);
+                aircraftRequest_ = full ? flightSweep_.next(active, Aircraft, reach) : air.center;
+                regionalRequest_ = full;
+                aircraftTask_ = std::async(std::launch::async, fetchMapAircraft,
+                    aircraftRequest_, regionalRequest_, full ? requestedDensity : 0);
+            }
+        }
+    }
+
+    auto& sea = model_.marine;
+    if (!active.browsingMap || !sea.center.valid()) sea.select(center, active.hideStationary);
+    else sea.select(sea.center, active.hideStationary);
+    marineChanged_ = false;
+    if (readyFuture(marineTask_)) {
+        try {
+            auto result = marineTask_.get();
+            if (active.browsingMap && result.ok)
+                sea.select(marineRequest_, active.hideStationary);
+            sea.accept(std::move(result), marineRequest_, now);
+            if (sea.center.lat == marineRequest_.lat && sea.center.lon == marineRequest_.lon)
+                marineChanged_ = true;
+        } catch (...) {
+            marineTask_ = {};
+        }
+    }
+    const bool showShips = active.on(Marine) && !hidden_ &&
+        (full || board_.demand[Marine] || model_.layout.shows(Marine));
+    const size_t shipLimit = full ? maxDensity : mapFeedLimit;
+    liners_.update(sea, now, showShips, marineChanged_, shipLimit);
+    if (active.on(Marine)) {
+        bool changed = !vesselSweep_.matches(active);
+        bool windowDue = full && showShips && now >= sea.blockedUntil && (changed || sea.feed.ok) &&
+            now + MarineGrid::interval >= sea.refreshAt + (changed ? MarineGrid::areaPoll : MarineGrid::windowPoll);
+        if (!marineTask_.valid() && (windowDue || sea.due(now, showShips, full))) {
+            auto span = localNewsMiles(active);
+            marineRequest_ = full ? vesselSweep_.next(active, Marine, marineRadius(center, span)) : sea.center;
+            marineRequested_ = full ? marineRadius(marineRequest_, span) : MarineGrid::radius;
+            marineTask_ = std::async(std::launch::async, fetchMapMarine,
+                marineRequest_, shipLimit, marineRequested_);
+        }
+    }
+
+    auto& sat = model_.satellites;
+    if (!active.browsingMap || !sat.sky.computed) sat.select(center, active.hideStarlink, active.hideNorad);
+    else sat.select(sat.sky.center, active.hideStarlink, active.hideNorad);
+    if (readyFuture(satelliteTask_)) {
+        try {
+            auto result = satelliteTask_.get();
+            if (active.browsingMap && result.computed)
+                sat.select(result.center, active.hideStarlink, active.hideNorad);
+            if (active.browsingMap && !result.computed && sat.sky.computed && utc < sat.sky.computed + 60)
+                sat.nextAt = utc + 5;
+            else {
+                if (active.browsingMap && !result.computed)
+                    sat.select(result.center, active.hideStarlink, active.hideNorad);
+                sat.accept(std::move(result), now);
+            }
+        } catch (...) {
+            satelliteTask_ = {};
+        }
+    }
+    const bool passData = active.on(Iss) || (active.on(HamPass) && board_.demand[HamPass]) ||
+        (active.on(TrainsSky) && board_.demand[TrainsSky]) ||
+        (active.on(TotalSats) && board_.demand[TotalSats]) ||
+        (active.on(CrewStations) && board_.demand[CrewStations]) ||
+        (active.on(Orbitals) && board_.demand[Orbitals]);
+    if (active.on(Satellites) || passData) {
+        const bool showing = active.on(Satellites) && !hidden_ &&
+            (full || board_.demand[Satellites] || model_.layout.shows(Satellites));
+        const bool catalogDue = passData && !hidden_ &&
+            (!sat.sky.computed || utc >= sat.sky.computed + 1800);
+        if ((showing || catalogDue) && !satelliteTask_.valid() &&
+            (utc >= sat.nextAt || utc < sat.sky.computed)) {
+            orbitCatalog_.markerLimit = full ? maxDensity : mapFeedLimit;
+            orbitCatalog_.markerArea = active.extraCapacity();
+            satelliteTask_ = std::async(std::launch::async, &OrbitCatalog::poll, &orbitCatalog_,
+                center, orbitPath_, active.hideStarlink, active.hideNorad);
+        }
+    }
+}
+
+void ShellController::updateAddress(Sample& sample, const Config& active, Tick now) {
+    if (!active.on(Adapter)) sample.adapter = {};
+    if (publicAddress_.select(active.publicIp ? sample.adapter : AdapterInfo{}, now))
+        discardAddress_ = true;
+    if (readyFuture(addressTask_)) {
+        try {
+            auto reply = addressTask_.get();
+            if (!discardAddress_) publicAddress_.accept(std::move(reply), now);
+        } catch (...) {
+            addressTask_ = {};
+        }
+    }
+    if (!hidden_ && board_.demand[Adapter] && !publicAddress_.local.empty() &&
+        !addressTask_.valid() && now >= publicAddress_.due) {
+        discardAddress_ = false;
+        addressTask_ = std::async(std::launch::async, fetchAddress,
+            publicAddress_.local.find(L':') != wstring::npos);
+    }
+    sample.adapter.publicIp = publicAddress_.address;
+}
+
 void ShellController::updateModel(bool record, bool next) {
     const Tick now = defaultNowMs();
     const Tick utc = utcSeconds();
@@ -324,10 +508,38 @@ void ShellController::updateModel(bool record, bool next) {
         for (auto& history : model_.history) history.clear();
     }
     if (record) lastSample_ = now;
+    pollSample(active, now);
+    updateTraffic(active, now, utc);
+    updateLaunch(active, now);
     updateClocks(model_, active, utc);
-    Sample sample{};
+    Sample sample = latestSample_;
     updateWeather(sample, active, utc);
-    model_.update(active, sample, now, record, next);
+    board_.update(model_, active, settings_, now, orbitPath_, hidden_, nullptr);
+    updateAddress(sample, active, now);
+    model_.update(active, std::move(sample), now, record, next);
+    const bool expanded = model_.layout.grid.capacity() > 1 || model_.customBars(active);
+    auto strip = launchTracker_.display(active, now, utc, !expanded && model_.layout.graph != Count,
+                                        model_.layout.held,
+                                        !expanded && model_.sample.song.available(),
+                                        !expanded && model_.sample.cooling.available(),
+                                        !expanded && model_.sample.adapter.available(),
+                                        !expanded && active.timeEnabled());
+    const bool music = expanded ? model_.sample.song.available()
+                                : launchTracker_.band == LaunchTracker::Band::Music;
+    const bool cooling = !expanded && launchTracker_.band == LaunchTracker::Band::Cooling;
+    const bool network = !expanded && launchTracker_.band == LaunchTracker::Band::Network;
+    const bool time = !expanded && launchTracker_.band == LaunchTracker::Band::Time;
+    const bool changed = time != model_.showTime || network != model_.showNetwork ||
+                         cooling != model_.showCooling || music != model_.showSong ||
+                         strip.key != model_.strip.key || strip.urgent != model_.strip.urgent;
+    model_.showTime = time;
+    model_.showCooling = cooling;
+    model_.showNetwork = network;
+    if (music && !model_.showSong) model_.songSince = now;
+    model_.showSong = music;
+    model_.strip = std::move(strip);
+    if (expanded && changed) model_.arrange(active, now);
+    board_.transitions(model_, active, now);
     refreshOverlay();
 }
 

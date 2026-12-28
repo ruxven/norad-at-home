@@ -1,5 +1,15 @@
 #include "instruments.hpp"
-#include <mmsystem.h>
+#include "platform/files.hpp"
+#include "platform/strings.hpp"
+#include <fstream>
+#include <cstring>
+#ifdef _WIN32
+extern "C" __declspec(dllimport) int __stdcall PlaySoundW(const wchar_t*,void*,unsigned);
+#define NORAD_SND_MEMORY 4u
+#define NORAD_SND_ASYNC 1u
+#define NORAD_SND_NODEFAULT 8u
+#define NORAD_SND_NOSTOP 0x10000u
+#endif
 #include <mutex>
 #include <set>
 
@@ -117,7 +127,11 @@ void sound(int kind){
         }
         return out;
     }();
-    PlaySoundW(reinterpret_cast<LPCWSTR>(&tones[kind]),nullptr,SND_MEMORY|SND_ASYNC|SND_NODEFAULT|SND_NOSTOP);
+#ifdef _WIN32
+    PlaySoundW(reinterpret_cast<LPCWSTR>(&tones[kind]),nullptr,NORAD_SND_MEMORY|NORAD_SND_ASYNC|NORAD_SND_NODEFAULT|NORAD_SND_NOSTOP);
+#else
+    (void)tones;(void)kind;
+#endif
 }
 #include "receipts.inc"
 void Instruments::show(Model& m,Metric id,Tick tick){
@@ -131,15 +145,14 @@ template<class T> static bool ready(std::future<T>& f){
 }
 static Series predictFromDisk(const Place& place,const wstring& path,Tick utc){
     if(path.empty())return {};
-    auto file=_wfopen(path.c_str(),L"rb");
+    std::ifstream file(utf8FromWide(path),std::ios::binary);
     if(!file)return {};
-    fseek(file,0,SEEK_END);auto length=ftell(file);rewind(file);
+    file.seekg(0,std::ios::end);auto length=file.tellg();file.seekg(0);
     string bytes;
     if(length>0 && length<=8*1024*1024){
-        bytes.resize(length);
-        if(fread(bytes.data(),1,length,file)!=size_t(length))bytes.clear();
+        bytes.resize(size_t(length));
+        if(!file.read(bytes.data(),length))bytes.clear();
     }
-    fclose(file);
     OrbitCatalog catalog;
     PassData data;
     if(catalog.load(bytes))catalog.passes(place,utc,data);
@@ -731,8 +744,8 @@ void Instruments::update(Model& m,const Config& c,Settings& s,Tick tick,const ws
             sweeps[target].next(c,target,12450); // Remember the local catalog footprint for zoom changes.
         if(c.browsingMap && sampleReach(target)>0){
             bool privateRadio=target==Aprs &&
-                (GetFileAttributesW((telemetryPath()+L"aprs-call.txt").c_str())!=INVALID_FILE_ATTRIBUTES ||
-                 GetFileAttributesW((telemetryPath()+L"aprs.csv").c_str())!=INVALID_FILE_ATTRIBUTES);
+                (fileExists(telemetryPath()+L"aprs-call.txt") ||
+                 fileExists(telemetryPath()+L"aprs.csv"));
             if(!privateRadio)request.place=sweeps[target].next(c,target,sampleReach(target));
         }
         request.newsSweep=sweep;

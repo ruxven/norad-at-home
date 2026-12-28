@@ -1,7 +1,7 @@
 #include "instruments.hpp"
 #include <picojson.h>
-#include <shlwapi.h>
-#include <xmllite.h>
+#include "platform/xml.hpp"
+#include "platform/text.hpp"
 #include <mutex>
 
 namespace hud {
@@ -12,7 +12,6 @@ struct Schedule {
     vector<Window> slots;
     wstring altitude;
 };
-struct Release {void operator()(IUnknown* p) const {p->Release();}};
 Tick instant(wstring value){
     // FAA effective times are UTC. The named zones are for local presentation.
     if(value.size()==19)value+=L'Z';
@@ -55,40 +54,37 @@ void appendWindow(Schedule& result,Tags& notice,Tags& area,Tags& schedule){
 }
 std::optional<Schedule> readSchedule(const string& xml,const wstring& id){
     if(xml.empty() || xml.size()>4*1024*1024)return {};
-    std::unique_ptr<IStream,Release> stream(SHCreateMemStream(reinterpret_cast<const BYTE*>(xml.data()),UINT(xml.size())));
-    IXmlReader* raw=nullptr;
-    if(!stream || FAILED(CreateXmlReader(__uuidof(IXmlReader),reinterpret_cast<void**>(&raw),nullptr)))return {};
-    std::unique_ptr<IXmlReader,Release> reader(raw);
-    if(FAILED(reader->SetProperty(XmlReaderProperty_DtdProcessing,DtdProcessing_Prohibit)) ||
-       FAILED(reader->SetProperty(XmlReaderProperty_MaxElementDepth,32)) ||
-       FAILED(reader->SetInput(stream.get())))return {};
+    auto root=parseXml(xml);
+    if(!root || root->name!=L"XNOTAM-Update")return {};
     Schedule result;
     Tags notice,area,schedule;
-    std::array<wstring,33> path;
-    XmlNodeType type;
-    HRESULT status;
-    while((status=reader->Read(&type))==S_OK){
-        UINT depth=0;
-        if(FAILED(reader->GetDepth(&depth)) || depth>=path.size())return {};
-        const wchar_t* value=nullptr;
-        if(type==XmlNodeType_Element){
-            if(FAILED(reader->GetLocalName(&value,nullptr)))return {};
-            path[depth]=value;
-            if(!depth && path[0]!=L"XNOTAM-Update")return {};
-            if(path[depth]==L"aseTFRArea")area.clear();
-            if(path[depth]==L"ScheduleGroup")schedule.clear();
-        }else if(type==XmlNodeType_Text && depth>=2){
-            auto& parent=path[depth-2];auto& key=path[depth-1];
-            Tags* target=parent==L"Not" || parent==L"NotUid"?&notice:
-                         parent==L"aseTFRArea"?&area:parent==L"ScheduleGroup"?&schedule:nullptr;
-            UINT n=0;
-            if(target && reader->GetValue(&value,&n)==S_OK && n<=64)(*target)[key]=wstring(value,n);
-        }else if(type==XmlNodeType_EndElement && path[depth]==L"ScheduleGroup"){
-            if(result.slots.size()>2048)return {};
+    bool malformed=false;
+    auto nodeText=[](const XmlNode& node){
+        wstring value=node.text;
+        for(auto& child:node.children)value+=child->text;
+        return value;
+    };
+    std::function<void(const XmlNode&,const wstring&,int)> walk=
+        [&](const XmlNode& node,const wstring& parent,int depth){
+        if(malformed)return;
+        if(depth>=32){malformed=true;return;}
+        if(node.name==L"aseTFRArea")area.clear();
+        if(node.name==L"ScheduleGroup")schedule.clear();
+        Tags* target=parent==L"Not" || parent==L"NotUid"?&notice:
+                     parent==L"aseTFRArea"?&area:parent==L"ScheduleGroup"?&schedule:nullptr;
+        if(target){
+            auto text=nodeText(node);
+            if(text.size()<=64)(*target)[node.name]=text;
+        }
+        for(auto& child:node.children)walk(*child,node.name,depth+1);
+        if(node.name==L"ScheduleGroup"){
+            if(result.slots.size()>2048){malformed=true;return;}
             appendWindow(result,notice,area,schedule);
         }
-    }
-    if(status!=S_FALSE || notice[L"noSeqNo"].empty() ||
+    };
+    for(auto& child:root->children)walk(*child,root->name,1);
+    if(malformed)return {};
+    if(notice[L"noSeqNo"].empty() ||
        notice[L"noSeqNo"].find_first_not_of(L"0123456789")!=wstring::npos ||
        wcstoul(notice[L"noSeqNo"].c_str(),nullptr,10)!=wcstoul(id.c_str()+2,nullptr,10))return {};
     // A NOTAM can cover nested zones and overlapping or disjoint windows.
@@ -101,7 +97,6 @@ std::optional<Schedule> readSchedule(const string& xml,const wstring& id){
     result.slots=std::move(merged);
     return result;
 }
-
 using Json=picojson::value;
 using Array=picojson::array;
 wstring field(const Json& object,const char* key){
