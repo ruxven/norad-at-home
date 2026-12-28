@@ -1568,6 +1568,48 @@ bool testConfigPersistenceAndMigration(){
     return true;
 }
 
+// Ported from testRename()'s preference half in tests/test.cpp: legacy
+// EvangelionHUD migration, copy-only-when-missing app data, and first-save
+// creation of missing parent directories (e.g. XDG config home).
+bool testPreferencesMigrationPure(){
+    static unsigned counter=0;
+    const auto root=std::filesystem::temp_directory_path()/
+        ("norad-core-test-prefs-"+std::to_string(processSeed())+"-"+std::to_string(counter++));
+    std::error_code ec;
+    std::filesystem::remove_all(root,ec);
+    CHECK(std::filesystem::create_directories(root,ec));
+    const auto oldBase=(root/L"EvangelionHUD").wstring();
+    const auto newBase=(root/L"norad-at-home").wstring();
+    const auto oldFile=oldBase+L".json",newFile=newBase+L".json";
+    Config original,imported;
+    original.selectMode(InfrastructureMode);original.columns=4;
+    CHECK(saveConfig(oldFile,original));
+    CHECK(saveConfig(oldBase+L".energy.json",original));
+    CHECK(restorePreferences(newFile,newFile,imported)==newFile);
+    CHECK(imported.mode==InfrastructureMode && imported.columns==4);
+    CHECK(loadConfig(newBase+L".energy.json",imported) && imported.columns==4);
+    // A newer profile is never overwritten by legacy files.
+    imported.columns=5;
+    CHECK(saveConfig(newFile,imported));
+    Config newer;
+    CHECK(restorePreferences(newFile,L"",newer)==newFile && newer.columns==5);
+    CHECK(loadConfig(oldFile,newer) && newer.columns==4);
+    // While the new file is missing, an existing legacy file stays untouched.
+    CHECK(std::filesystem::remove(std::filesystem::path(newFile),ec));
+    Config migrated;
+    CHECK(restorePreferences(newFile,L"",migrated)==newFile);
+    CHECK(migrated.mode==InfrastructureMode && migrated.columns==4);
+    CHECK(loadConfig(oldFile,migrated) && migrated.columns==4);
+    // Saving creates missing parent directories (XDG config home on first run).
+    const auto nested=(root/L"nested"/L"deeper"/L"norad-at-home.json").wstring();
+    Config nestedOut,nestedIn;
+    nestedOut.columns=3;nestedOut.corner=2;
+    CHECK(saveConfig(nested,nestedOut) && loadConfig(nested,nestedIn));
+    CHECK(nestedIn.columns==3 && nestedIn.corner==2);
+    std::filesystem::remove_all(root,ec);
+    return true;
+}
+
 } // namespace
 
 int main(){
@@ -1588,6 +1630,7 @@ int main(){
         {"stacks_and_shuffle",testStacksPure},
         {"map_alerts_and_cards",testMapAlertsPure},
         {"config_persistence_and_migration",testConfigPersistenceAndMigration},
+        {"preferences_migration_and_dirs",testPreferencesMigrationPure},
     };
     int failed=0;
     for(const auto& c:cases){

@@ -15,6 +15,10 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 
 option(NORAD_BUILD_TESTS "Build offline test executables" OFF)
 option(NORAD_BUILD_SCREENSHOTS "Build screenshot generator" OFF)
+option(NORAD_BUILD_QT "Build the Qt 6 shell (norad_at_home_qt) when Qt 6 is available" ON)
+if(WIN32)
+  option(NORAD_BUILD_WIN32_SHELL "Build the legacy Win32 shell (norad-at-home.exe)" ON)
+endif()
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -137,6 +141,31 @@ target_compile_options(norad_core PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -finput-charset=UTF-8 -fexec-charset=UTF-8>
   $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra>
 )
+if(WIN32 AND MINGW)
+  # Match build.ps1's static runtime/import check for all norad_core consumers.
+  target_link_options(norad_core INTERFACE -static)
+endif()
+
+if(WIN32)
+  # M2: the Qt shell only needs the platform-neutral core plus file storage.
+  # Keeping a dedicated target avoids pulling GDI+/Win32 UI objects from the
+  # full legacy norad_core archive into norad-at-home-qt.exe.
+  add_library(norad_core_neutral STATIC ${NORAD_CORE_SOURCES_NEUTRAL} src/platform/storage_win32.cpp)
+  target_compile_definitions(norad_core_neutral PUBLIC UNICODE _UNICODE)
+  # Neutral core still supplies the feed symbols referenced by cruises.cpp;
+  # the Qt HTTP backend arrives in M4a, so use the injectable empty fallback.
+  target_compile_definitions(norad_core_neutral PRIVATE NORAD_QT_HTTP_FALLBACK)
+  target_link_libraries(norad_core_neutral PUBLIC norad_astronomy ${NORAD_WIN_LIBS})
+  target_include_directories(norad_core_neutral PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+  target_compile_options(norad_core_neutral PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -finput-charset=UTF-8 -fexec-charset=UTF-8>)
+  if(MINGW)
+    target_link_options(norad_core_neutral INTERFACE -static)
+  endif()
+endif()
+
 # Match build.ps1: GCC 12 warns on picojson's inactive union in these translation units.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   set_source_files_properties(
@@ -152,6 +181,7 @@ set_source_files_properties(
 )
 
 if(WIN32)
+  if(NORAD_BUILD_WIN32_SHELL)
   add_executable(norad_at_home WIN32 ${NORAD_APP_SOURCES} ${NORAD_RESOURCE})
   target_link_libraries(norad_at_home PRIVATE norad_core)
   target_compile_options(norad_at_home PRIVATE
@@ -162,7 +192,6 @@ if(WIN32)
   # Match build.ps1's static runtime/import check by default for MinGW release builds.
   if(MINGW)
     target_link_options(norad_at_home PRIVATE -static -municode)
-    target_link_options(norad_core INTERFACE -static)
   endif()
 
   # Convenience copy mirroring build.ps1 outputs. Best-effort because source may be read-only
@@ -175,6 +204,7 @@ if(WIN32)
       -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/copy_outputs.cmake
     COMMENT "Copying norad-at-home.exe to dist/ and NORAD@home.scr (best-effort)"
   )
+  endif()
 
   if(NORAD_BUILD_TESTS)
     enable_testing()
@@ -237,4 +267,83 @@ else()
   target_include_directories(norad_core_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
   target_compile_options(norad_core_tests PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -finput-charset=UTF-8 -fexec-charset=UTF-8>)
   add_test(NAME norad_core_tests COMMAND norad_core_tests)
+endif()
+
+# M2: Qt 6 application shell. Links the neutral core + Qt Core/Gui/Widgets/Network;
+# no GDI+ or Win32 UI translation units are part of this target.
+if(NORAD_BUILD_QT)
+  find_package(Qt6 QUIET COMPONENTS Core Gui Widgets Network)
+  if(Qt6_FOUND)
+    set(NORAD_QT_SHELL_LIB_SOURCES
+      src/qt/overlay_widget.cpp
+      src/qt/placeholder_windows.cpp
+      src/qt/shell_controller.cpp
+    )
+    set(_norad_qt_shell_abs "")
+    foreach(_s IN LISTS NORAD_QT_SHELL_LIB_SOURCES)
+      list(APPEND _norad_qt_shell_abs "${CMAKE_CURRENT_SOURCE_DIR}/${_s}")
+    endforeach()
+    list(APPEND _norad_qt_shell_abs "${CMAKE_CURRENT_SOURCE_DIR}/src/qt/main.cpp")
+    string(REPLACE ";" "\n" _norad_qt_shell_nl "${_norad_qt_shell_abs}")
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/norad_qt_shell_sources.txt" CONTENT "${_norad_qt_shell_nl}\n")
+
+    add_custom_target(norad_qt_no_win32_headers
+      COMMAND ${CMAKE_COMMAND}
+        -DNORAD_QT_SHELL_SOURCES_FILE=${CMAKE_CURRENT_BINARY_DIR}/norad_qt_shell_sources.txt
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_no_win32_qt.cmake
+      COMMENT "Checking Qt shell sources for Win32/GDI+ headers and calls"
+      VERBATIM)
+
+    if(WIN32)
+      set(NORAD_QT_CORE_TARGET norad_core_neutral)
+    else()
+      set(NORAD_QT_CORE_TARGET norad_core)
+    endif()
+    add_library(norad_qt_shell STATIC ${NORAD_QT_SHELL_LIB_SOURCES})
+    target_link_libraries(norad_qt_shell PUBLIC ${NORAD_QT_CORE_TARGET} Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
+    target_include_directories(norad_qt_shell PUBLIC
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_options(norad_qt_shell PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -finput-charset=UTF-8 -fexec-charset=UTF-8>)
+    add_dependencies(norad_qt_shell norad_qt_no_win32_headers)
+    set_target_properties(norad_qt_shell PROPERTIES AUTOMOC ON AUTORCC ON)
+
+    if(WIN32)
+      add_executable(norad_at_home_qt WIN32 src/qt/main.cpp src/qt/resources.qrc ${NORAD_RESOURCE})
+    else()
+      add_executable(norad_at_home_qt src/qt/main.cpp src/qt/resources.qrc)
+    endif()
+    set_target_properties(norad_at_home_qt PROPERTIES
+      AUTOMOC ON
+      AUTORCC ON
+      OUTPUT_NAME $<IF:$<BOOL:${WIN32}>,norad-at-home-qt,norad-at-home>)
+    target_link_libraries(norad_at_home_qt PRIVATE norad_qt_shell)
+    target_compile_options(norad_at_home_qt PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -finput-charset=UTF-8 -fexec-charset=UTF-8>)
+    if(WIN32 AND MINGW)
+      # Console-style main() with Qt entrypoint; keep the static runtime.
+      target_link_options(norad_at_home_qt PRIVATE -static)
+    endif()
+
+    if(NORAD_BUILD_TESTS OR NOT WIN32)
+      add_executable(norad_qt_shell_tests tests/qt_shell_tests.cpp)
+      target_link_libraries(norad_qt_shell_tests PRIVATE norad_qt_shell)
+      target_include_directories(norad_qt_shell_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+      target_compile_options(norad_qt_shell_tests PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -finput-charset=UTF-8 -fexec-charset=UTF-8>)
+      target_compile_definitions(norad_qt_shell_tests PRIVATE
+        NORAD_QT_EXE_PATH="$<TARGET_FILE:norad_at_home_qt>")
+      if(WIN32 AND MINGW)
+        target_link_options(norad_qt_shell_tests PRIVATE -static)
+      endif()
+      add_test(NAME norad_qt_shell_tests COMMAND norad_qt_shell_tests)
+      set_tests_properties(norad_qt_shell_tests PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endif()
+  else()
+    message(STATUS "NORAD: Qt 6 (Core Gui Widgets Network) not found; skipping Qt shell (set NORAD_BUILD_QT=OFF to silence)")
+  endif()
 endif()

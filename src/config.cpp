@@ -1,5 +1,7 @@
 #include "instruments.hpp"
 #include "json_util.hpp"
+#include <filesystem>
+#include <system_error>
 
 namespace hud {
 using namespace json;
@@ -284,6 +286,41 @@ bool saveConfig(const wstring& path,const Config& c){
     obj["lockedReadings"]=Json(locks);
     obj["explicitReadings"]=Json(true);
     return saveObject(path,obj);
+}
+
+// Copy only app data from the same directory. Never overwrite a new profile
+// or touch the old files, so older portable copies remain usable.
+wstring restorePreferences(const wstring& portable,const wstring& local,Config& c){
+    auto legacy=[](const wstring& file){
+        return file.substr(0,file.find_last_of(L"\\/")+1)+L"EvangelionHUD";
+    };
+    auto plain=[](const wstring& file){
+        std::error_code ec;
+        const auto status=std::filesystem::symlink_status(std::filesystem::path(file),ec);
+        return !ec && std::filesystem::is_regular_file(status);
+    };
+    auto copyNew=[](const wstring& from,const wstring& to){
+        std::error_code ec;
+        return std::filesystem::copy_file(std::filesystem::path(from),std::filesystem::path(to),
+                                          std::filesystem::copy_options::none,ec) && !ec;
+    };
+    if(!local.empty()){
+        auto prefix=local.substr(0,local.find_last_of(L'.'));
+        for(auto suffix:{L".weather.json",L".satellites.csv",L".satellites.csv.retry",L".energy.json"}){
+            auto dest=prefix+suffix,old=legacy(local)+suffix;
+            if(!plain(dest) && plain(old))copyNew(old,dest);
+        }
+    }
+    for(auto file:{portable,local})if(!file.empty() && loadConfig(file,c))return file;
+    for(auto file:{portable,local})if(!file.empty()){
+        auto old=legacy(file)+L".json";
+        if(!plain(old) || !loadConfig(old,c))continue;
+        if(copyNew(old,file))return file;
+        if(file!=local && !local.empty() && copyNew(old,local))return local;
+        return file;
+    }
+    c.color=c.skinPrimary();
+    return portable;
 }
 
 } // namespace hud

@@ -1,0 +1,646 @@
+#include "shell_controller.hpp"
+#include "overlay_widget.hpp"
+#include "placeholder_windows.hpp"
+#include "qt_util.hpp"
+
+#include "instruments.hpp"
+
+#include <QAction>
+#include <QApplication>
+#include <QGuiApplication>
+#include <QMenu>
+#include <QMessageBox>
+#include <QScreen>
+#include <QStyle>
+#include <QSystemTrayIcon>
+#include <QTimer>
+
+#include <algorithm>
+#include <cmath>
+
+namespace hud::qt {
+namespace {
+
+void updateClocks(Model& model, const Config& config, Tick utc) {
+    // clocks() appends WorldTime rows; replace its entries instead of growing
+    // the map forever. No other feeds are populated by the M2 placeholder.
+    static const Metric clockReadings[] = {
+        Zulu, GpsWeek, Julian, Sidereal, Position, Locator, Antipode, Declination, WorldTime
+    };
+    for (Metric id : clockReadings) model.instruments.erase(id);
+    clocks(model.instruments, config, utc);
+}
+
+Rect toRect(const QRect& r) {
+    Rect out;
+    out.left = r.left();
+    out.top = r.top();
+    out.right = r.left() + r.width();
+    out.bottom = r.top() + r.height();
+    return out;
+}
+
+QString aboutCredits(const Config& config) {
+    QString text;
+    text += QStringLiteral("NORAD@home   /   1.30.0   /   ZIPFX\n");
+    text += QStringLiteral("Independent project. No affiliation with or endorsement by NORAD.\n");
+    text += QStringLiteral("github.com/ChrisToumanian/norad-at-home\n\n");
+    text += QStringLiteral("FairGazette · GDACS · NASA EONET · Caltrans · DriveBC · IMF PortWatch · World Bank\n");
+    text += translated(config, L"Weather by Open-Meteo.com") + QStringLiteral("  ·  CC BY 4.0\n");
+    text += QStringLiteral("Power plants · WRI et al. 2021 · reduced Global Power Plant Database · CC BY 4.0\n");
+    text += translated(config, L"City data by GeoNames") + QStringLiteral("  ·  geonames.org  ·  selected, ranked and tiled\n");
+    text += QStringLiteral("CC BY 4.0  ·  creativecommons.org/licenses/by/4.0/\n");
+    text += QStringLiteral("Coastlines  ·  Natural Earth  ·  naturalearthdata.com\n");
+    text += QStringLiteral("Launch Library 2  ·  The Space Devs  ·  thespacedevs.com\n");
+    text += QStringLiteral("CelesTrak  ·  celestrak.org  ·  SGP4  ·  github.com/aholinch/sgp4\n");
+    text += translated(config, L"Public IP") + QStringLiteral("  ·  ipify.org\n");
+    text += QStringLiteral("Astronomy Engine  ·  Don Cross  ·  github.com/cosinekitty/astronomy\n");
+    text += QStringLiteral("Sky catalog  ·  D3-Celestial  ·  © 2015 Olaf Frohn  ·  BSD-3-Clause\n");
+    text += QStringLiteral("HearHam  ·  OurAirports  ·  GeoNames CC BY 4.0  ·  Natural Earth\n");
+    text += QStringLiteral("NOAA  ·  NASA  ·  USGS  ·  NIFC WFIGS  ·  RainViewer  ·  CAMS / Open-Meteo\n");
+    text += QStringLiteral("TeleGeography  ·  submarinecablemap.com  ·  IODA  ·  CAISO\n");
+    text += QStringLiteral("FAA TFR  ·  tfr.faa.gov  ·  APRS World  ·  aprs.world  ·  Wikidata CC0\n");
+    text += QStringLiteral("OpenFreeMap  ·  © OpenMapTiles  ·  © OpenStreetMap contributors  ·  openstreetmap.org/copyright\n");
+    text += QStringLiteral("Terrain  ·  Mapzen  ·  SRTM, GMTED, NED and ETOPO1  ·  registry.opendata.aws/terrain-tiles/\n");
+    text += QStringLiteral("Sea routes  ·  Eurostat / ORNL  ·  EUPL 1.2  ·  github.com/eurostat/searoute\n");
+    text += QStringLiteral("Additional sources and licenses in INSTRUMENTS.md\n");
+    text += QStringLiteral("Open Waters AIS  ·  openwaters.io/ais/  ·  Data: AISHub contributors  ·  www.aishub.net\n");
+    text += QStringLiteral("adsb.lol  ·  ODbL 1.0  ·  opendatacommons.org/licenses/odbl/1-0/");
+    return text;
+}
+
+} // namespace
+
+ShellController::ShellController(QObject* parent) : QObject(parent) {}
+
+ShellController::~ShellController() {
+    if (tickTimer_) tickTimer_->stop();
+    if (saveTimer_) saveTimer_->stop();
+    delete overlay_;
+    overlay_ = nullptr;
+    delete mapWindow_;
+    mapWindow_ = nullptr;
+    delete settingsWindow_;
+    settingsWindow_ = nullptr;
+}
+
+bool ShellController::initialize(const QString& configPath, bool explicitConfig) {
+    explicitConfig_ = explicitConfig;
+    customConfigPath_ = configPath;
+    if (explicitConfig_) {
+        configPath_ = configPath;
+        const auto wide = toWString(configPath_);
+        restorePreferences(wide, wide, config_);
+    } else {
+        const auto local = settingsPath(true);
+        const auto portable = settingsPath(false);
+        const auto chosen = restorePreferences(portable, local, config_);
+        configPath_ = toQString(chosen);
+    }
+    if (configPath_.isEmpty()) configPath_ = toQString(settingsPath(true));
+
+    wasWindowed_ = config_.windowed;
+    activeMask_ = config_.active().mask;
+    activeMode_ = config_.active().mode;
+    activeMusic_ = config_.active().nowPlaying;
+    hidden_ = false;
+    mapOpen_ = false;
+    beforeMapHidden_ = false;
+    dirty_ = false;
+
+    ensurePlaceholderWindows();
+    overlay_ = new OverlayWidget();
+    buildTray();
+
+    tickTimer_ = new QTimer(this);
+    tickTimer_->setInterval(1000);
+    connect(tickTimer_, &QTimer::timeout, this, [this] {
+        updateModel(true, false);
+        if (mapOpen_) refreshPlaceholderWindows();
+    });
+
+    saveTimer_ = new QTimer(this);
+    saveTimer_->setSingleShot(true);
+    saveTimer_->setInterval(400);
+    connect(saveTimer_, &QTimer::timeout, this, [this] { saveNow(); });
+
+    auto* gui = qobject_cast<QGuiApplication*>(QCoreApplication::instance());
+    if (gui) {
+        auto watchScreen = [this](QScreen* screen) {
+            if (!screen) return;
+            connect(screen, &QScreen::geometryChanged, this, [this](const QRect&) { placeOverlay(); });
+            connect(screen, &QScreen::availableGeometryChanged, this, [this](const QRect&) { placeOverlay(); });
+        };
+        for (QScreen* screen : gui->screens()) watchScreen(screen);
+        connect(gui, &QGuiApplication::screenAdded, this, [this, watchScreen](QScreen* screen) {
+            watchScreen(screen);
+            placeOverlay();
+        });
+        connect(gui, &QGuiApplication::screenRemoved, this, [this](QScreen*) { placeOverlay(); });
+        connect(gui, &QGuiApplication::primaryScreenChanged, this, [this](QScreen*) { placeOverlay(); });
+    }
+    return true;
+}
+
+void ShellController::buildTray() {
+    menu_ = new QMenu();
+    connect(menu_, &QMenu::aboutToShow, this, [this] { refreshTrayMenu(); });
+
+    auto addAction = [this](const QString& text, std::function<void()> fn) {
+        QAction* action = menu_->addAction(text);
+        connect(action, &QAction::triggered, this, [fn = std::move(fn)] { fn(); });
+        return action;
+    };
+
+    mapAction_ = addAction(translated(config_, L"Map window"), [this] { openMap(); });
+    settingsAction_ = addAction(translated(config_, L"&Settings…"), [this] { openSettings(); });
+    saverAction_ = addAction(translated(config_, L"Screensaver"), [this] { openScreensaverPlaceholder(); });
+
+    modeMenu_ = menu_->addMenu(translated(config_, L"Operating mode"));
+    modeActions_.clear();
+    for (int i = 0; i < ModeCount; ++i) {
+        QAction* action = modeMenu_->addAction(translated(config_, modes[i]));
+        action->setCheckable(true);
+        connect(action, &QAction::triggered, this, [this, i] { setMode(i); });
+        modeActions_.append(action);
+    }
+
+    cornerMenu_ = menu_->addMenu(translated(config_, L"&Corner"));
+    cornerActions_.clear();
+    for (int i = 0; i < 4; ++i) {
+        QAction* action = cornerMenu_->addAction(translated(config_, corners[i]));
+        action->setCheckable(true);
+        connect(action, &QAction::triggered, this, [this, i] { setCorner(i); });
+        cornerActions_.append(action);
+    }
+
+    widgetSeparator_ = menu_->addSeparator();
+    holdAction_ = addAction(translated(config_, L"&Hold layout"), [this] { holdOrResume(); });
+    nextAction_ = addAction(translated(config_, L"&Next reading"), [this] { nextReading(); });
+    hideAction_ = addAction(translated(config_, L"H&ide HUD"), [this] { toggleHud(); });
+    menu_->addSeparator();
+    aboutAction_ = addAction(translated(config_, L"&About && credits"), [this] { openAbout(); });
+    quitAction_ = addAction(translated(config_, L"&Quit"), [this] { quit(); });
+
+    tray_ = new QSystemTrayIcon(this);
+    QIcon icon(QStringLiteral(":/norad/hud.ico"));
+    if (icon.isNull() || icon.availableSizes().isEmpty()) {
+        icon = QApplication::style()->standardIcon(QStyle::SP_ComputerIcon);
+    }
+    tray_->setIcon(icon);
+    tray_->setContextMenu(menu_);
+    updateTrayTooltip();
+    trayAvailable_ = QSystemTrayIcon::isSystemTrayAvailable();
+    if (trayAvailable_) {
+        tray_->show();
+        connect(tray_, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
+            if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
+                if (config_.windowed) openMap();
+                else openSettings();
+            }
+        });
+    }
+    refreshTrayMenu();
+}
+
+void ShellController::ensurePlaceholderWindows() {
+    if (!mapWindow_) {
+        mapWindow_ = new MapPlaceholder();
+        mapWindow_->setOnClose([this] { closeMap(); });
+        mapWindow_->onWidgetMode = [this] { toggleWidgetMode(); };
+        mapWindow_->onOpenSettings = [this] { openSettings(); };
+        mapWindow_->onOpenAbout = [this] { openAbout(); };
+    }
+    if (!settingsWindow_) {
+        settingsWindow_ = new SettingsPlaceholder();
+        settingsWindow_->onShowHud = [this] { showHud(); };
+        settingsWindow_->onOpenMap = [this] { openMap(); };
+        settingsWindow_->onOpenAbout = [this] { openAbout(); };
+    }
+}
+
+std::vector<Screen> ShellController::enumerateScreens() const {
+    std::vector<Screen> out;
+    auto* gui = qobject_cast<QGuiApplication*>(QCoreApplication::instance());
+    if (!gui) return out;
+    QScreen* primary = gui->primaryScreen();
+    QList<QScreen*> ordered;
+    if (primary) ordered.append(primary);
+    for (QScreen* screen : gui->screens()) {
+        if (screen && screen != primary) ordered.append(screen);
+    }
+    int fallbackIndex = 0;
+    for (QScreen* screen : ordered) {
+        Screen item;
+        item.id = toWString(screen->name());
+        if (item.id.empty()) item.id = toWString(QStringLiteral("display-%1").arg(++fallbackIndex));
+        // Qt works in device-independent pixels and scales windows per DPR.
+        // Feed those DIPs to fitGrid/anchor with dpi=96 so legacy 96-DPI
+        // margins and 320-unit panels keep the same visual proportions.
+        const QRect area = screen->availableGeometry();
+        item.work = toRect(area);
+        item.dpi = 96;
+        item.primary = (screen == primary);
+        out.push_back(item);
+    }
+    return out;
+}
+
+Screen ShellController::targetScreen() const {
+    const auto list = enumerateScreens();
+    if (list.empty()) return {};
+    for (const auto& item : list) {
+        if (!config_.monitor.empty() && item.id == config_.monitor) return item;
+    }
+    return list.front();
+}
+
+void ShellController::placeOverlay() {
+    if (!overlay_) return;
+    const auto platform = QGuiApplication::platformName();
+    if (platform.startsWith(QLatin1String("wayland")) && !waylandNoticeLogged_) {
+        waylandNoticeLogged_ = true;
+        qWarning().noquote()
+            << "NORAD@home: Wayland compositors do not let clients position top-level overlays; "
+               "corner/margin placement and click-through are best-effort. "
+               "Run with QT_QPA_PLATFORM=xcb (XWayland) for X11-style positioning.";
+    }
+    const Screen target = targetScreen();
+    if (target.work.right <= target.work.left || target.work.bottom <= target.work.top) return;
+    displayId_ = toQString(target.id);
+    const Config active = config_.active();
+    Grid grid = fitGrid(target, config_);
+    if (grid.columns <= 0 || grid.rows <= 0) return;
+    if (model_.layout.grid.columns == grid.columns && model_.layout.grid.rows == grid.rows) {
+        grid.stacks = model_.layout.grid.stacks;
+    }
+    model_.layout.grid = grid;
+    model_.arrange(active);
+    model_.layout.grid.pack(model_, active);
+    const int width = model_.layout.grid.width();
+    int height = model_.layout.grid.visibleHeight();
+    if (height <= 0) height = model_.layout.grid.height();
+    if (width <= 0 || height <= 0) return;
+    const int edgeMargin = int((static_cast<long long>(config_.margin) * target.dpi + 48) / 96);
+    const Rect dest = anchor(target.work, width, height, config_.corner, edgeMargin);
+    overlay_->setGeometry(dest.left, dest.top, width, height);
+    refreshOverlay();
+}
+
+void ShellController::refreshOverlay() {
+    if (!overlay_) return;
+    PlaceholderFrame frame;
+    frame.model = &model_;
+    frame.config = &config_;
+    frame.skin = &config_.selectedSkin();
+    frame.utc = utcSeconds();
+    frame.columns = std::max(1, model_.layout.grid.columns);
+    frame.rows = std::max(1, model_.layout.grid.rows);
+    overlay_->setPlaceholder(frame);
+}
+
+void ShellController::updateModel(bool record, bool next) {
+    const Tick now = defaultNowMs();
+    const Tick utc = utcSeconds();
+    const Config active = config_.active();
+    if (record && lastSample_ && now - lastSample_ > 5000) {
+        for (auto& history : model_.history) history.clear();
+    }
+    if (record) lastSample_ = now;
+    updateClocks(model_, active, utc);
+    Sample sample{};
+    model_.update(active, sample, now, record, next);
+    refreshOverlay();
+}
+
+void ShellController::applyChangedActiveView() {
+    const Config active = config_.active();
+    const Tick now = defaultNowMs();
+    const bool switched = activeMode_ != active.mode;
+    if (switched) model_.layout.preview = Count;
+    if (switched && active.mode == TrafficMode && active.on(Aircraft)) {
+        model_.showAircraft(now);
+    } else if (active.on(Aircraft) && !(activeMask_ & bit(Aircraft))) {
+        model_.showAircraft(now);
+    } else if (active.on(Satellites) && (!(activeMask_ & bit(Satellites)) ||
+               model_.satellites.sky.hideStarlink != config_.hideStarlink ||
+               model_.satellites.sky.hideNorad != config_.hideNorad)) {
+        model_.showSatellites(now);
+    } else if (active.on(Marine) && (!(activeMask_ & bit(Marine)) ||
+               model_.marine.hideStationary != config_.hideStationary)) {
+        model_.showMarine(now);
+    }
+    activeMask_ = active.mask;
+    activeMusic_ = active.nowPlaying;
+    activeMode_ = active.mode;
+}
+
+void ShellController::change() {
+    requestSave();
+    updateTrayTooltip();
+    if (config_.windowed != wasWindowed_) {
+        wasWindowed_ = config_.windowed;
+        if (config_.windowed) {
+            openMap();
+            if (!mapOpen_) {
+                config_.windowed = wasWindowed_ = false;
+            }
+        } else {
+            mapOpen_ = false;
+            if (mapWindow_) mapWindow_->hide();
+            showHud();
+        }
+    }
+    if (mapOpen_) {
+        refreshPlaceholderWindows();
+        refreshTrayMenu();
+        refreshOverlay();
+        updateOverlayVisibility();
+        return;
+    }
+    applyChangedActiveView();
+    placeOverlay();
+    updateModel(false, false);
+    updateOverlayVisibility();
+    refreshPlaceholderWindows();
+    refreshTrayMenu();
+}
+
+void ShellController::start(bool openMapRequested, bool settingsRequested, bool startup,
+                            bool marine, bool satellites) {
+    (void)startup;
+    const Tick now = defaultNowMs();
+    const Config active = config_.active();
+    if (marine && active.on(Marine)) model_.showMarine(now);
+    else if (satellites && active.on(Satellites)) model_.showSatellites(now);
+    else if (active.mode == TrafficMode && active.on(Aircraft)) model_.showAircraft(now);
+    activeMask_ = active.mask;
+    activeMusic_ = active.nowPlaying;
+    activeMode_ = active.mode;
+    hidden_ = false;
+    mapOpen_ = false;
+    beforeMapHidden_ = false;
+
+    placeOverlay();
+    updateModel(true, false);
+    if (config_.windowed || openMapRequested) openMap();
+    else updateOverlayVisibility();
+    if (settingsRequested || !trayAvailable_) openSettings();
+    refreshPlaceholderWindows();
+    refreshTrayMenu();
+    if (tickTimer_) tickTimer_->start();
+}
+
+void ShellController::shutdown() {
+    if (tickTimer_) tickTimer_->stop();
+    if (saveTimer_) saveTimer_->stop();
+    saveNow();
+    if (tray_) tray_->hide();
+    if (overlay_) overlay_->hide();
+    if (mapWindow_) mapWindow_->hide();
+    if (settingsWindow_) settingsWindow_->hide();
+}
+
+void ShellController::openMap() {
+    ensurePlaceholderWindows();
+    if (!mapOpen_) beforeMapHidden_ = hidden_;
+    mapOpen_ = true;
+    hidden_ = false;
+    if (overlay_) overlay_->hide();
+    refreshPlaceholderWindows();
+    refreshTrayMenu();
+    refreshOverlay();
+    if (mapWindow_) {
+        mapWindow_->show();
+        mapWindow_->raise();
+        mapWindow_->activateWindow();
+    }
+    updateOverlayVisibility();
+}
+
+void ShellController::closeMap() {
+    const bool wasOpen = mapOpen_;
+    mapOpen_ = false;
+    if (mapWindow_) mapWindow_->hide();
+    if (!wasOpen) return;
+    hidden_ = config_.windowed || beforeMapHidden_;
+    if (!hidden_) showHud();
+    else updateOverlayVisibility();
+    refreshPlaceholderWindows();
+    refreshTrayMenu();
+}
+
+void ShellController::toggleWidgetMode() {
+    if (config_.windowed) {
+        config_.windowed = false;
+        change();
+    } else {
+        beforeMapHidden_ = false;
+        closeMap();
+    }
+}
+
+void ShellController::showHud() {
+    hidden_ = false;
+    if (mapOpen_) {
+        mapOpen_ = false;
+        if (mapWindow_) mapWindow_->hide();
+    }
+    placeOverlay();
+    model_.layout.settle(defaultNowMs());
+    updateModel(false, false);
+    updateOverlayVisibility();
+    refreshTrayMenu();
+    refreshPlaceholderWindows();
+}
+
+void ShellController::hideHud() {
+    hidden_ = true;
+    updateOverlayVisibility();
+    refreshTrayMenu();
+}
+
+void ShellController::toggleHud() {
+    if (hidden_) showHud();
+    else hideHud();
+}
+
+void ShellController::holdOrResume() {
+    model_.layout.held = !model_.layout.held;
+    model_.layout.settle(defaultNowMs());
+    updateModel(false, false);
+    refreshTrayMenu();
+    refreshPlaceholderWindows();
+}
+
+void ShellController::nextReading() {
+    updateModel(false, true);
+    refreshOverlay();
+}
+
+void ShellController::setMode(int index) {
+    if (index < 0 || index >= ModeCount) return;
+    config_.selectMode(Mode(index));
+    model_.layout.preview = Count;
+    change();
+}
+
+void ShellController::setCorner(int corner) {
+    if (corner < 0 || corner >= 4) return;
+    config_.corner = corner;
+    change();
+}
+
+void ShellController::openSettings() {
+    ensurePlaceholderWindows();
+    refreshPlaceholderWindows();
+    if (!settingsWindow_) return;
+    settingsWindow_->show();
+    settingsWindow_->raise();
+    settingsWindow_->activateWindow();
+    refreshPlaceholderWindows();
+}
+
+void ShellController::openAbout() {
+    auto* box = new QMessageBox(QMessageBox::Information,
+                                translated(config_, L"About NORAD@home"),
+                                aboutCredits(config_), QMessageBox::Ok,
+                                settingsWindow_ ? static_cast<QWidget*>(settingsWindow_) : nullptr);
+    box->setAttribute(Qt::WA_DeleteOnClose, true);
+    box->setModal(false);
+    box->show();
+}
+
+void ShellController::openScreensaverPlaceholder() {
+    auto* box = new QMessageBox(QMessageBox::Information,
+                                translated(config_, L"Screensaver"),
+                                QStringLiteral("The Qt screen saver arrives in M5."),
+                                QMessageBox::Ok, nullptr);
+    box->setAttribute(Qt::WA_DeleteOnClose, true);
+    box->setModal(false);
+    box->show();
+}
+
+void ShellController::updateOverlayVisibility() {
+    if (!overlay_) return;
+    if (!hidden_ && !mapOpen_) {
+        overlay_->show();
+    } else {
+        overlay_->hide();
+    }
+}
+
+bool ShellController::overlayVisible() const {
+    return overlay_ && overlay_->isVisible() && !hidden_ && !mapOpen_;
+}
+
+void ShellController::refreshPlaceholderWindows() {
+    ensurePlaceholderWindows();
+    const QString summary = placeholderSummary();
+    if (mapWindow_) mapWindow_->refreshText(summary);
+    if (settingsWindow_) settingsWindow_->refreshText(summary);
+}
+
+QString ShellController::placeholderSummary() const {
+    QStringList lines;
+    lines << QStringLiteral("Profile: %1").arg(configPath_);
+    lines << QStringLiteral("Mode: %1").arg(translated(config_, modes[int(config_.mode)]));
+    lines << QStringLiteral("Corner: %1  ·  margin: %2  ·  scale: %3%")
+                 .arg(translated(config_, corners[std::clamp(config_.corner, 0, 3)]))
+                 .arg(config_.margin)
+                 .arg(config_.scale);
+    lines << QStringLiteral("Columns: %1  ·  rows: %2  ·  windowed map: %3  ·  HUD hidden: %4")
+                 .arg(config_.columns)
+                 .arg(config_.rows)
+                 .arg(config_.windowed ? QStringLiteral("yes") : QStringLiteral("no"))
+                 .arg(hidden_ ? QStringLiteral("yes") : QStringLiteral("no"));
+    lines << QStringLiteral("Monitor: %1").arg(displayId_.isEmpty() ? QStringLiteral("(auto)") : displayId_);
+    lines << QStringLiteral("Skin: %1  ·  language: %2")
+                 .arg(toQString(config_.selectedSkin().name), toQString(config_.locale().name));
+    lines << QStringLiteral("Layout: %1  ·  focus: %2")
+                 .arg(model_.layout.held ? QStringLiteral("held") : QStringLiteral("shuffling"),
+                      model_.layout.focus == Count
+                          ? QStringLiteral("(idle)")
+                          : translated(config_, readingName(model_.layout.focus)));
+    return lines.join(QLatin1Char('\n'));
+}
+
+void ShellController::requestSave() {
+    dirty_ = true;
+    if (saveTimer_) saveTimer_->start();
+}
+
+void ShellController::saveNow() {
+    if (!dirty_) return;
+    if (!configPath_.isEmpty() && saveConfig(toWString(configPath_), config_)) {
+        dirty_ = false;
+        return;
+    }
+    const auto fallback = settingsPath(true);
+    if (!fallback.empty() && saveConfig(fallback, config_)) {
+        configPath_ = toQString(fallback);
+        dirty_ = false;
+        return;
+    }
+    if (!saveFailedNotified_) {
+        saveFailedNotified_ = true;
+        qWarning().noquote()
+            << "NORAD@home: could not save settings; changes will last until Quit.";
+    }
+}
+
+void ShellController::refreshTrayMenu() {
+    if (!menu_) return;
+    for (int i = 0; i < modeActions_.size(); ++i) {
+        modeActions_[i]->setChecked(i == int(config_.mode));
+    }
+    for (int i = 0; i < cornerActions_.size(); ++i) {
+        cornerActions_[i]->setChecked(i == config_.corner);
+    }
+    const bool showWidgetActions = !mapOpen_ && !config_.windowed;
+    if (cornerMenu_) cornerMenu_->menuAction()->setVisible(showWidgetActions);
+    if (widgetSeparator_) widgetSeparator_->setVisible(showWidgetActions);
+    if (holdAction_) {
+        holdAction_->setVisible(showWidgetActions);
+        holdAction_->setText(translated(config_, model_.layout.held ? L"&Resume shuffle" : L"&Hold layout"));
+    }
+    if (nextAction_) nextAction_->setVisible(showWidgetActions);
+    if (hideAction_) {
+        hideAction_->setVisible(showWidgetActions);
+        hideAction_->setText(translated(config_, hidden_ ? L"S&how HUD" : L"H&ide HUD"));
+    }
+    updateTrayTooltip();
+}
+
+void ShellController::updateTrayTooltip() {
+    if (!tray_) return;
+    tray_->setToolTip(translated(config_, L"NORAD@home  ·  Right-click for Settings"));
+}
+
+void ShellController::quit() {
+    shutdown();
+    QCoreApplication::quit();
+}
+
+QString ShellController::commandForLaunch(bool mapFlag, bool settingsFlag, bool startupFlag) {
+    if (startupFlag) return {};
+    if (mapFlag) return QStringLiteral("map");
+    if (settingsFlag) return QStringLiteral("settings");
+    return QStringLiteral("open");
+}
+
+void ShellController::handleCommand(const QString& command) {
+    if (command == QLatin1String("quit")) quit();
+    else if (command == QLatin1String("map")) openMap();
+    else if (command == QLatin1String("settings")) openSettings();
+    else if (command == QLatin1String("open")) {
+        if (config_.windowed) {
+            openMap();
+        } else {
+            if (!mapOpen_) showHud();
+            openSettings();
+        }
+    }
+}
+
+} // namespace hud::qt

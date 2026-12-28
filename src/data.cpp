@@ -56,34 +56,6 @@ static Place location(const Json& obj){
 }
 using json::loadObject;
 using json::saveObject;
-// Copy only app data from the same directory. Never overwrite a new profile
-// or touch the old files, so older portable copies remain usable.
-wstring restorePreferences(const wstring& portable,const wstring& local,Config& c){
-    auto legacy=[](const wstring& file){
-        return file.substr(0,file.find_last_of(L"\\/")+1)+L"EvangelionHUD";
-    };
-    auto plain=[](const wstring& file){
-        DWORD a=GetFileAttributesW(file.c_str());
-        return a!=INVALID_FILE_ATTRIBUTES && !(a&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT));
-    };
-    if(!local.empty()){
-        auto prefix=local.substr(0,local.find_last_of(L'.'));
-        for(auto suffix:{L".weather.json",L".satellites.csv",L".satellites.csv.retry",L".energy.json"}){
-            auto dest=prefix+suffix,old=legacy(local)+suffix;
-            if(!plain(dest) && plain(old))CopyFileW(old.c_str(),dest.c_str(),TRUE);
-        }
-    }
-    for(auto file:{portable,local})if(!file.empty() && loadConfig(file,c))return file;
-    for(auto file:{portable,local})if(!file.empty()){
-        auto old=legacy(file)+L".json";
-        if(!plain(old) || !loadConfig(old,c))continue;
-        if(CopyFileW(old.c_str(),file.c_str(),TRUE))return file;
-        if(file!=local && !local.empty() && CopyFileW(old.c_str(),local.c_str(),TRUE))return local;
-        return file;
-    }
-    c.color=c.skinPrimary();
-    return portable;
-}
 void EnergyMeter::load(const wstring& file){
     path=file;
     Json data;

@@ -1,5 +1,6 @@
 #include "../instruments.hpp"
 #include "../json_util.hpp"
+#include <filesystem>
 #include <shlobj.h>
 
 namespace hud {
@@ -43,6 +44,9 @@ bool saveObject(const wstring& path, const picojson::object& obj) {
     if (path.empty()) return false;
     auto encoded = Json(obj).serialize(true);
     auto tmp = path + format(L".%lu.tmp", GetCurrentProcessId());
+    std::error_code ec;
+    const auto parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent, ec);
     HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;

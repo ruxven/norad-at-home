@@ -14,7 +14,7 @@ HttpClient* httpClient() {
     return g_httpClient.load(std::memory_order_acquire);
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) || defined(NORAD_QT_HTTP_FALLBACK)
 namespace {
 constexpr const wchar_t* defaultUserAgent =
     L"norad-at-home/1.11 (https://github.com/ChrisToumanian/norad-at-home)";

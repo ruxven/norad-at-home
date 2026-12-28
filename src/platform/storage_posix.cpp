@@ -2,6 +2,7 @@
 #include "../instruments.hpp"
 #include "../json_util.hpp"
 #include <cstdlib>
+#include <filesystem>
 #include <unistd.h>
 
 namespace hud {
@@ -43,6 +44,9 @@ bool saveObject(const wstring& path, const picojson::object& obj) {
     auto encoded = Json(obj).serialize(true);
     auto tmp = path + format(L".%lu.tmp", static_cast<unsigned long>(processSeed()));
     const string narrowTmp = utf8(tmp), narrowPath = utf8(path);
+    std::error_code ec;
+    const auto parent = std::filesystem::path(narrowPath).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent, ec);
     FILE* f = fopen(narrowTmp.c_str(), "wb");
     if (!f) return false;
     size_t written = fwrite(encoded.data(), 1, encoded.size(), f);

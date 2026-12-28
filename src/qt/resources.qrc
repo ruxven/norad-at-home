@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="/norad">
+    <file alias="hud.ico">../hud.ico</file>
+  </qresource>
+</RCC>
