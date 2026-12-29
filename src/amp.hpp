@@ -1,5 +1,9 @@
 #pragma once
+#ifdef NORAD_QT_RENDER
+#include "qt/gdiplus_qt.hpp"
+#else
 #include <gdiplus.h>
+#endif
 
 // Common hardware details in panel-local units. The full map and the clock
 // row can draw the same trim without making a temporary widget bitmap.

@@ -2,8 +2,12 @@
 #include "map-details.hpp"
 #include "instruments.hpp"
 #include "phosphor.hpp"
+#ifdef NORAD_QT_RENDER
+#include "qt/gdiplus_qt.hpp"
+#else
 #include <objidl.h>
 #include <gdiplus.h>
+#endif
 #include "aero.hpp"
 #include "amp.hpp"
 #include <cmath>
@@ -356,10 +360,10 @@ WallEdges compose(SaverFrame& f,const Model& m,const Config& config,const Panel&
     }
     f.lastStripAt=m.layout.stripAt;
     // Distribute multiple bands across separate gaps before stacking any.
-    int slots=bars<=rows?rows:rows+1;
+    int bandSlots=bars<=rows?rows:rows+1;
     int next=0;
     for(int i=0;i<=rows;i++){
-        while(next<bars && (bars==1?f.bandSlot:next*slots/bars)==i){
+        while(next<bars && (bars==1?f.bandSlot:next*bandSlots/bars)==i){
             auto& band=packed.bars[next++];
             paint(band,50*unit);
         }
@@ -800,6 +804,13 @@ bool SaverFrame::render(Model& model,const Config& config,int w,int h,Tick utc,T
     return true;
 }
 
+#ifndef NORAD_QT_RENDER
+namespace {
+Tick motionTime(){
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+}
 namespace {
 constexpr UINT frameReadyMsg=WM_APP+29;
 constexpr UINT_PTR motionTimer=1;
@@ -823,11 +834,6 @@ struct FrameTimer {
         }else std::this_thread::sleep_until(due);
     }
 };
-
-Tick motionTime(){
-    using namespace std::chrono;
-    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-}
 }
 
 // One renderer per open saver. Keep at most one waiting snapshot and one
@@ -1186,4 +1192,5 @@ LRESULT CALLBACK ScreenSaver::proc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     if(!s->leaving){s->leaving=true;PostMessageW(s->owner,exitSaverMsg,0,0);}
     return 0;
 }
+#endif // !NORAD_QT_RENDER
 } // namespace hud

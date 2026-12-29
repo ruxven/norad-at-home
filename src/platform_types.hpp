@@ -50,8 +50,10 @@ struct CalendarTime {
     unsigned short wHour = 0, wMinute = 0, wSecond = 0, wMilliseconds = 0;
 };
 using ColorRef = std::uint32_t; // 0x00BBGGRR, matches Win32 COLORREF layout
-struct Rect  { long left = 0; long top = 0; long right = 0; long bottom = 0; };
-struct Point { long x = 0; long y = 0; };
+// Match Win32 RECT/POINT (32-bit LONG) so shared layout code has identical
+// geometry and narrowing behavior on every host.
+struct Rect  { std::int32_t left = 0; std::int32_t top = 0; std::int32_t right = 0; std::int32_t bottom = 0; };
+struct Point { std::int32_t x = 0; std::int32_t y = 0; };
 using HDC = void*;
 #endif
 

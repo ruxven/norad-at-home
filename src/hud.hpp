@@ -25,6 +25,11 @@
 #include <vector>
 
 #include "platform_types.hpp"
+#ifdef NORAD_QT_RENDER
+// Shared renderer translation units need the small platform compatibility
+// surface before any HUD header declares HWND/HDC/UINT-based interfaces.
+#include "qt/platform_qt.hpp"
+#endif
 
 namespace hud {
 using std::wstring;
@@ -1157,7 +1162,7 @@ struct ReadingLink {
     Rect bounds{};
     ReportLink source;
     Rect footer() const;
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(NORAD_QT_RENDER)
     void drawFooter(HDC dc,Rect area,bool hot) const;
 #endif
 };
@@ -1194,7 +1199,11 @@ struct Surface {
     Grid grid;
     size_t pixelCount() const {return size_t(grid.width())*grid.height();}
     int size=0; // Physical pixels per cell.
-#ifdef _WIN32
+#ifdef NORAD_QT_RENDER
+    // The Qt backend owns a stable raster buffer. OverlayWidget presents a
+    // QImage view of this storage; layout and drawing stay in this class.
+    vector<uint32_t> storage;
+#elif defined(_WIN32)
     HDC dc=nullptr;
     HBITMAP bitmap=nullptr;
     HGDIOBJ old=nullptr;

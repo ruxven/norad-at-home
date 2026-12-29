@@ -79,7 +79,7 @@ struct Projection {
 };
 
 template <class Fn>
-void townGroups(int id, Fn emit) {
+void townGroups(int id, Fn consume) {
     static const Atlas towns(22, "TWN1");
     if (!towns.data) return;
     auto tile = towns.tile(id);
@@ -88,7 +88,7 @@ void townGroups(int id, Fn emit) {
         tile.p += 4;
         auto length = tile.word();
         if (length > tile.left()) break;
-        emit(Reader{tile.p, tile.p + length}, region);
+        consume(Reader{tile.p, tile.p + length}, region);
         tile.p += length;
     }
 }

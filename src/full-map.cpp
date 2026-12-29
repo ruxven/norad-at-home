@@ -1,7 +1,11 @@
 #include "full-map.hpp"
 #include "phosphor.hpp"
+#ifdef NORAD_QT_RENDER
+#include "qt/gdiplus_qt.hpp"
+#else
 #include <objidl.h>
 #include <gdiplus.h>
+#endif
 #include "map-symbols.hpp"
 #include "counter.hpp"
 #include "aero.hpp"
@@ -1362,17 +1366,17 @@ void FullMapView::placeComments(Tick now){
     };
     // Prefer different kinds of report in a burst. When only news fits,
     // allow a second story if the two markers are well separated.
-    int slots=comments.size()<=1 && pool.size()>1 && cueRandom()%4==0?2:1;
+    int commentSlots=comments.size()<=1 && pool.size()>1 && cueRandom()%4==0?2:1;
     auto before=comments.size();
     for(auto& a:pool){
         // Keep routine craft spaced out on a busy map. On a quiet map
         // their separate timer must not extend the end-of-round pause.
         if(a.group==2 && now<history.nextCraft && now<history.lastClose+quietTime)continue;
         if(active[a.group] || (a.group==1 && now<nextNews))continue;
-        if(open(a) && !--slots)break;
+        if(open(a) && !--commentSlots)break;
     }
     if(comments.size()==before)return;
-    if(!before && slots && active[1]){
+    if(!before && commentSlots && active[1]){
         const auto& first=targets[comments.front().target];
         for(auto& a:pool){
             if(a.group!=1)continue;
@@ -2936,12 +2940,14 @@ void MapPicks::drawNeighbors(vector<uint32_t>& pixels,double scale)const{
 }
 // Redraw just the hovered glyph over the completed frame. Pointer motion
 // does not enqueue a model copy, a new atlas, or a network request.
+#ifndef NORAD_QT_RENDER
 void MapPicks::Mark::highlight(HDC dc,float x,float y,float size,bool scope)const{
     Gdiplus::Graphics g(dc);
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
     Plot::marker(g,scope,unmeasuredFire?Fires:key.type,x,y,heading,
                  responder || unmeasuredFire?Gdiplus::Color(255,61,51):Gdiplus::Color(250,250,250),size,glyph);
 }
+#endif
 
 void drawOrbitals(Gdiplus::Graphics& g,Surface& surface,const Model& model,const Config& c,
                   unsigned station,float width,float height){
@@ -3074,6 +3080,15 @@ static void terrain(const FullMapView& view,vector<uint32_t>& pixels){
             }
         }
     } job{view,pixels};
+    #ifdef NORAD_QT_RENDER
+    // The Qt renderer uses the same independent row bands with portable
+    // workers; the legacy Windows path keeps its threadpool implementation.
+    std::vector<std::thread> workers;
+    workers.reserve(bands-1);
+    for(int i=1;i<bands;i++)workers.emplace_back([&job]{job.run();});
+    job.run();
+    for(auto& worker:workers)worker.join();
+#else
     auto work=CreateThreadpoolWork([](PTP_CALLBACK_INSTANCE,void* state,PTP_WORK){
         static_cast<Job*>(state)->run();
     },&job,nullptr);
@@ -3083,6 +3098,7 @@ static void terrain(const FullMapView& view,vector<uint32_t>& pixels){
         WaitForThreadpoolWorkCallbacks(work,FALSE);
         CloseThreadpoolWork(work);
     }
+#endif
 }
 
 // Project one scale ahead on a worker. A job owns its input and bitmap,

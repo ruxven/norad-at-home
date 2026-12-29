@@ -1,4 +1,5 @@
 #include "map-window.hpp"
+#include "map-selection.hpp"
 #include "instruments.hpp"
 #include "vector-tile.hpp"
 #include <windowsx.h>
@@ -66,7 +67,7 @@ void MapDetails::update(HWND window,ManualMap& map,const Config& c,RECT plot){
         updateContours(window,map,c,w,h);
 }
 
-bool MapWindow::supports(Metric id){return id==LaunchBar || (mapSource(id) && !FullMapView::isScene(id));}
+bool MapWindow::supports(Metric id){return mapSelectionSupports(id);}
 void MapWindow::toggleGroup(Config& config,Mode group){
     // Use the same membership as the rail, even when a category is folded.
     // A Map click must leave the other readings in that category alone.
@@ -126,34 +127,26 @@ Grid MapWindow::fitReadings(int w,int h,int dpi,int density,const Config& source
     return g;
 }
 Config MapWindow::selection(const Config& source) const {
+    MapSelectionState state;
+    state.readings=readings;
+    state.focus=focus;
+    state.radius=manual.miles;
+    state.window=window!=nullptr;
+    state.density=density;
+    state.minutes=minutes;
+    state.location=location;
+    state.newsTown=newsTown;
+    state.home=home;
     if(readings){
-        auto c=source.active();
-        c.setReading(RoadCameras,false);c.setReading(Roads,false);
         auto grid=readingGrid();
-        c.columns=grid.columns;c.rows=grid.rows;c.corner=0;
-        c.skin=Skin::Default;c.color=ink;c.brightness=100;
-        c.fullMap=c.browsingMap=false;
-        c.shuffle=false;
-        return c;
+        state.readingColumns=grid.columns;
+        state.readingRows=grid.rows;
+    }else{
+        auto plot=plotRect();
+        if(plot.bottom>plot.top && plot.right>plot.left)
+            state.plotAspect=double(plot.right-plot.left)/(plot.bottom-plot.top);
     }
-    Config c=source;
-    c.setAllReadings(false);
-    // The map window has its own neutral inspector. Keep the saved HUD
-    // skin and custom tint for the widget and the screen saver.
-    c.skin=Skin::Default;c.color=orange;c.brightness=100;
-    c.fullMap=true;c.browsingMap=true;c.windowRadius=manual.miles;
-    auto plot=plotRect();
-    if(plot.bottom>plot.top && plot.right>plot.left)
-        c.windowAspect=double(plot.right-plot.left)/(plot.bottom-plot.top);
-    if(location.valid()){c.place=location;c.mapPanned=true;}
-    c.newsTown=newsTown.valid()?newsTown:home;
-    if(window){c.windowDensity=density;c.windowMinutes=minutes;}
-    bool solo=supports(focus) && source.readingOn(focus);
-    for(int i=0;i<ReadingEnd;++i){
-        auto id=Metric(i);
-        if(supports(id) && (solo && id!=Roads?id==focus:source.readingOn(id)))c.setReading(id,true);
-    }
-    return c;
+    return mapSelection(source,state);
 }
 bool MapWindow::open(HWND owner,const Config& config,const RECT& work){
     host=owner;prefs=&config;

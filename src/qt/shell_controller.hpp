@@ -2,6 +2,7 @@
 
 #include "hud.hpp"
 #include "instruments.hpp"
+#include "map-selection.hpp"
 #include "platform/platform.hpp"
 
 #include <QList>
@@ -98,6 +99,8 @@ private:
     void applyChangedActiveView();
     void updateTrayTooltip();
     QString placeholderSummary() const;
+    Config mapConfig();
+    void updateMap();
     void pollSample(const Config& active, Tick now);
     void updateTraffic(const Config& active, Tick now, Tick utc);
     void updateLaunch(const Config& active, Tick now);
@@ -117,6 +120,8 @@ private:
     bool trayAvailable_ = false;
     bool waylandNoticeLogged_ = false;
     bool saveFailedNotified_ = false;
+    MapSelectionState mapSelection_;
+    bool mapSelectionValid_ = false;
     unsigned activeMask_ = 0;
     Mode activeMode_ = AllMode;
     bool activeMusic_ = true;

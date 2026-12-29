@@ -1,5 +1,9 @@
 #pragma once
+#ifdef NORAD_QT_RENDER
+#include "qt/gdiplus_qt.hpp"
+#else
 #include <gdiplus.h>
+#endif
 #include <algorithm>
 #include <map>
 #include <optional>

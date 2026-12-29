@@ -3,8 +3,14 @@
 #include <mutex>
 #include <cstdlib>
 #include <cstring>
+#ifdef NORAD_QT_RENDER
+#include "qt/gdiplus_qt.hpp"
+#include "platform/resources.hpp"
+#include "platform/strings.hpp"
+#else
 #include <objidl.h>
 #include <gdiplus.h>
+#endif
 
 namespace hud {
 namespace {
@@ -35,15 +41,25 @@ struct Atlas {
     const BYTE* index=nullptr;
     const BYTE* data=nullptr;
     size_t size=0;
+#ifdef NORAD_QT_RENDER
+    std::string storage;
+#endif
     Atlas(int id=3,const char* magic="HUD1"){
+        constexpr size_t header=4+4*(rows*cols+1);
+#ifdef NORAD_QT_RENDER
+        storage=resourceData(unsigned(id));
+        if(storage.size()<header || std::memcmp(storage.data(),magic,4))return;
+        auto base=reinterpret_cast<const BYTE*>(storage.data());
+        index=base+4;data=base+header;size=storage.size()-header;
+#else
         auto module=GetModuleHandleW(nullptr);
         auto resource=FindResourceW(module,MAKEINTRESOURCEW(id),RT_RCDATA);
         if(!resource)return;
-        constexpr size_t header=4+4*(rows*cols+1);
         auto bytes=SizeofResource(module,resource);
         auto base=static_cast<const BYTE*>(LockResource(LoadResource(module,resource)));
         if(!base || bytes<header || std::memcmp(base,magic,4))return;
         index=base+4;data=base+header;size=bytes-header;
+#endif
     }
     Reader tile(int id) const {
         uint32_t bounds[2];
@@ -111,7 +127,7 @@ struct Coast {
 
 // Each town group has a country, optional US state and a bounded
 // stream of ordinary city records. Read only tiles touching this view.
-template<class Fn> void townGroups(int id,Fn emit){
+template<class Fn> void townGroups(int id,Fn consume){
     static const Atlas towns(22,"TWN1");
     if(!towns.data)return;
     auto tile=towns.tile(id);
@@ -119,7 +135,7 @@ template<class Fn> void townGroups(int id,Fn emit){
         const auto* region=tile.p;tile.p+=4;
         auto length=tile.word();
         if(length>tile.left())break;
-        emit(Reader{tile.p,tile.p+length},region);
+        consume(Reader{tile.p,tile.p+length},region);
         tile.p+=length;
     }
 }
@@ -135,12 +151,22 @@ void collect(Reader r,const Projection& project,int south,int west,int halfWidth
         auto pos=project(south+double(y)/unit,west+double(x)/unit);
         if(project.globe && pos.X*pos.X+pos.Y*pos.Y>project.scale*project.scale)continue;
         if(std::abs(pos.X)>halfWidth-3 || std::abs(pos.Y)>halfHeight-2)continue;
+        #ifdef NORAD_QT_RENDER
+        auto text=wideFromUtf8(std::string(name,len));
+        if(text.empty() || text.size()>80)continue;
+#else
         wchar_t text[80];
         int count=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,name,len,text,80);
         if(count<=0)continue;
+        wstring textValue(text,count);
+#endif
         auto where=std::upper_bound(cities.begin(),cities.end(),rank,
                                    [](unsigned a,const auto& b){return a>b.rank;});
-        cities.insert(where,{pos.X,pos.Y,rank,wstring(text,count)});
+#ifdef NORAD_QT_RENDER
+        cities.insert(where,{pos.X,pos.Y,rank,std::move(text)});
+#else
+        cities.insert(where,{pos.X,pos.Y,rank,std::move(textValue)});
+#endif
         if(cities.size()>limit)cities.pop_back();
     }
 }
@@ -223,6 +249,9 @@ struct Borders {
 #include "map-context.inc"
 }
 
+#ifndef NORAD_QT_RENDER
+// The Qt renderer links map_neutral.cpp for these search/sweep helpers.
+// map.cpp retains the shared atlas rendering path below.
 // Look up only the chosen city's edition. No online reverse geocoding.
 search::Edition search::newsEdition(const Place& city){
     const hud::Atlas places(21,"NWS1");
@@ -419,6 +448,8 @@ void search::addPlaces(search::Atlas& out,const Place& origin,double cityMiles,b
         }
     }
 }
+
+#endif // !NORAD_QT_RENDER
 
 float AirField::sample(float east,float north) const {
     float x=std::clamp(east/spacing+cols/2,0.f,float(cols-1));

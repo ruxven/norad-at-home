@@ -8,6 +8,8 @@ class QPushButton;
 
 namespace hud::qt {
 
+class MapCanvas;
+
 // Small modeless placeholder windows for M2. They stand in for the real
 // Qt Settings dialog (M5) and Map/readings window (M3/M4) so every tray action
 // and config transition works end-to-end without Win32 UI.
@@ -33,8 +35,10 @@ public:
     std::function<void()> onOpenAbout;
 
     void refreshText(const QString& summary);
+    MapCanvas* mapCanvas() const { return canvas_; }
 
 private:
+    MapCanvas* canvas_ = nullptr;
     QLabel* summary_ = nullptr;
     QPushButton* widgetMode_ = nullptr;
 };

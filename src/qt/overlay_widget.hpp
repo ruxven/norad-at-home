@@ -2,6 +2,7 @@
 
 #include "hud.hpp"
 
+#include <QImage>
 #include <QWidget>
 
 namespace hud::qt {
@@ -26,7 +27,9 @@ void paintPlaceholder(QPainter& painter, const QSizeF& size, const PlaceholderFr
 void paintPanelPlaceholder(QPainter& painter, const QRectF& rect, const Panel& panel,
                            const PlaceholderFrame& frame);
 
-// Frameless, click-through, translucent desktop overlay (M2 placeholder).
+// Frameless, click-through, translucent desktop overlay. The normal shell
+// path renders the shared Surface/render.cpp scene into an owned QImage;
+// the M2 placeholder painter remains available for compatibility tests.
 class OverlayWidget : public QWidget {
 public:
     explicit OverlayWidget(QWidget* parent = nullptr);
@@ -34,11 +37,20 @@ public:
     void setPlaceholder(const PlaceholderFrame& frame);
     const PlaceholderFrame& placeholder() const { return frame_; }
 
+    // Render the real HUD. Returns false when the model has no usable grid.
+    bool renderFrame(const Model& model, const Config& config, Tick utc);
+    bool hasFrame() const { return hasFrame_; }
+    int frameWidth() const { return image_.width(); }
+    int frameHeight() const { return image_.height(); }
+
 protected:
     void paintEvent(QPaintEvent* event) override;
 
 private:
     PlaceholderFrame frame_;
+    Surface surface_;
+    QImage image_;
+    bool hasFrame_ = false;
 };
 
 } // namespace hud::qt

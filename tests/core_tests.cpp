@@ -5,6 +5,7 @@
 #include "map-search.hpp"
 #include "parsers.hpp"
 #include "json_util.hpp"
+#include "map-selection.hpp"
 #include "platform/platform.hpp"
 #include "platform/png.hpp"
 #include "platform/resources.hpp"
@@ -1966,6 +1967,80 @@ bool testM4PlatformFeedsAndProviders(){
     return true;
 }
 
+bool testMapSelectionPure(){
+    Config source;
+    source.windowed=true;
+    source.skin=Skin::Quasar;
+    source.color=rgb(12,34,56);
+    source.brightness=61;
+    source.fullMap=false;
+    source.browsingMap=false;
+    source.windowAspect=1.25;
+    source.windowDensity=77;
+    source.windowMinutes=33;
+    source.place=Place{L"Home",35.0,139.0,L"JP"};
+    source.setAllReadings(false);
+    source.setReading(Aircraft,true);
+    source.setReading(Marine,true);
+    source.setReading(Roads,true);
+    source.setReading(Cpu,true);
+
+    MapSelectionState state;
+    state.window=true;
+    state.focus=Aircraft;
+    state.radius=42;
+    state.density=99;
+    state.minutes=45;
+    state.home=source.place;
+    state.location=Place{L"Panned",36.0,140.0,L"JP"};
+    state.newsTown=Place{L"News",37.0,141.0,L"JP"};
+    state.plotAspect=16.0/9.0;
+
+    Config map=mapSelection(source,state);
+    CHECK(map.fullMap && map.browsingMap);
+    CHECK(map.skin==Skin::Default && map.color==orange && map.brightness==100);
+    CHECK(map.windowRadius==42);
+    CHECK(std::abs(map.windowAspect-16.0/9.0)<1e-9);
+    CHECK(map.place.name==L"Panned" && map.mapPanned);
+    CHECK(map.newsTown.name==L"News");
+    CHECK(map.windowDensity==99 && map.windowMinutes==45);
+    CHECK(map.readingOn(Aircraft) && map.readingOn(Roads));
+    CHECK(!map.readingOn(Marine)); // Solo keeps the focused layer and Roads.
+    CHECK(!map.readingOn(Cpu));    // Non-map readings never leak into the map.
+    CHECK(mapSelectionSupports(LaunchBar));
+    CHECK(mapSelectionSupports(Aircraft));
+    CHECK(!mapSelectionSupports(Orbitals));
+    CHECK(!mapSelectionSupports(Juno));
+    CHECK(!mapSelectionSupports(Planets));
+
+    // Invalid plot rectangles preserve the source aspect.
+    MapSelectionState noPlot=state;
+    noPlot.plotAspect=0;
+    CHECK(mapSelection(source,noPlot).windowAspect==1.25);
+
+    // No window: retain source density/minutes, and no valid focus means the
+    // ordinary multi-source selection instead of solo mode.
+    MapSelectionState background=state;
+    background.window=false;
+    background.focus=Count;
+    Config normal=mapSelection(source,background);
+    CHECK(normal.windowDensity==source.windowDensity);
+    CHECK(normal.windowMinutes==source.windowMinutes);
+    CHECK(normal.readingOn(Aircraft) && normal.readingOn(Marine) && normal.readingOn(Roads));
+
+    // The readings-grid branch remains distinct from the map branch.
+    MapSelectionState readings=state;
+    readings.readings=true;
+    readings.readingColumns=3;
+    readings.readingRows=2;
+    Config cards=mapSelection(source,readings);
+    CHECK(!cards.fullMap && !cards.browsingMap && !cards.shuffle);
+    CHECK(cards.columns==3 && cards.rows==2 && cards.corner==0);
+    CHECK(!cards.readingOn(Roads) && !cards.readingOn(RoadCameras));
+    CHECK(cards.color==rgb(239,238,240));
+    return true;
+}
+
 } // namespace
 
 int main(){
@@ -1990,6 +2065,7 @@ int main(){
         {"m4a_parsing_cache_and_paths",testM4aParsingCacheAndPaths},
         {"m4a_http_transport",testM4aHttpTransport},
         {"m4_platform_feeds_and_providers",testM4PlatformFeedsAndProviders},
+        {"map_selection_pure",testMapSelectionPure},
     };
     int failed=0;
     for(const auto& c:cases){

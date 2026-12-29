@@ -1,5 +1,6 @@
 // M2 Qt shell tests. Run under QT_QPA_PLATFORM=offscreen with an isolated
 // temporary profile so the user's real config is never touched.
+#include "qt/map_canvas.hpp"
 #include "qt/overlay_widget.hpp"
 #include "qt/placeholder_windows.hpp"
 #include "qt/shell_controller.hpp"
@@ -214,6 +215,84 @@ bool testOverlayPlacementAndConfigRoundTrip() {
     CHECK(!controller.mapOpen());
     controller.shutdown();
 
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    return true;
+}
+
+bool testMapCanvasPersistentRenderAndConfig() {
+    const auto root = tempRoot("map-canvas");
+    const auto profile = root / "map.json";
+    Config seed;
+    seed.windowed = true;
+    seed.place = Place{L"Tokyo", 35.6895, 139.6917, L", JP"};
+    seed.setAllReadings(false);
+    seed.setReading(Aircraft, true);
+    seed.setReading(Marine, true);
+    seed.setReading(Weather, true);
+    CHECK(saveConfig(profile.wstring(), seed));
+
+    ShellController controller;
+    CHECK(controller.initialize(QString::fromStdWString(profile.wstring()), true));
+    controller.start(false, false, false, false, false);
+    CHECK(controller.mapOpen());
+    MapPlaceholder* map = controller.mapWindow();
+    CHECK(map != nullptr);
+    MapCanvas* canvas = map->mapCanvas();
+    CHECK(canvas != nullptr);
+
+    CHECK(waitFor([&] { return canvas->hasFrame(); }, 10000));
+    const QImage first = canvas->frameImage();
+    CHECK(!first.isNull());
+    CHECK(first.format() == QImage::Format_RGB32);
+    CHECK(first.size() == canvas->size());
+    bool opaque = true;
+    bool hasGeography = false;
+    for (int y = 0; y < first.height(); ++y) {
+        const auto* row = reinterpret_cast<const QRgb*>(first.constScanLine(y));
+        for (int x = 0; x < first.width(); ++x) {
+            opaque = opaque && qAlpha(row[x]) == 255;
+            hasGeography = hasGeography || row[x] != qRgb(0x18, 0x18, 0x18);
+        }
+    }
+    CHECK(opaque);
+    CHECK(hasGeography);
+
+    const FullMapView& view = canvas->view();
+    CHECK(view.windowed);
+    CHECK(view.config.fullMap);
+    CHECK(view.config.browsingMap);
+    CHECK(view.config.on(Aircraft));
+    CHECK(view.config.on(Marine));
+    CHECK(!view.config.on(Weather));
+    CHECK(view.config.windowRadius == ManualMap::homeRadius);
+    CHECK(view.config.windowAspect > 0);
+    CHECK(view.manual.startingCity.name == L"Tokyo");
+    CHECK(canvas->picks().plot.right > canvas->picks().plot.left);
+
+    // The canvas/view must survive model refreshes instead of being rebuilt.
+    FullMapView* persistent = &canvas->view();
+    controller.updateModel(false, false);
+    CHECK(controller.mapWindow() == map);
+    CHECK(map->mapCanvas() == canvas);
+    CHECK(&canvas->view() == persistent);
+    CHECK(canvas->hasFrame());
+
+    canvas->resize(800, 600);
+    CHECK(waitFor([&] {
+        return canvas->hasFrame() && canvas->frameImage().size() == QSize(800, 600);
+    }, 5000));
+
+    // Config changes refresh the map-selected home/config, not the HUD config.
+    controller.config().place = Place{L"Testville", 40.0, -75.0, L", US"};
+    controller.change();
+    CHECK(waitFor([&] { return canvas->view().config.place.name == L"Testville"; }, 5000));
+    CHECK(canvas->view().config.fullMap);
+    CHECK(canvas->view().config.browsingMap);
+    CHECK(!canvas->view().config.on(Weather));
+    CHECK(controller.config().place.name == L"Testville");
+
+    controller.shutdown();
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
     return true;
@@ -576,6 +655,8 @@ bool testShellWeatherFetchAndCache() {
     const auto root = tempRoot("weather");
     const auto profile = root / "weather-profile.json";
     Config seed;
+    // This exercises the HUD weather path, so keep the map window closed.
+    seed.windowed = false;
     // Keep the fake client isolated to the weather request; the other feeds
     // share the process-wide HttpClient and are exercised by live tests.
     seed.setAllReadings(false);
@@ -638,6 +719,7 @@ int main() {
     struct Case { const char* name; bool (*run)(); };
     const Case cases[] = {
         {"overlay_placement_and_config", testOverlayPlacementAndConfigRoundTrip},
+        {"map_canvas_persistent_render_and_config", testMapCanvasPersistentRenderAndConfig},
         {"parent_directories_on_save", testParentDirectoriesCreatedOnSave},
         {"single_instance_ipc_and_quit", testSingleInstanceIpcAndQuit},
         {"qt_paths_and_xdg_locations", testQtPathsAndXdgLocations},

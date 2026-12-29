@@ -1,5 +1,9 @@
 #pragma once
+#ifdef NORAD_QT_RENDER
+#include "qt/gdiplus_qt.hpp"
+#else
 #include <gdiplus.h>
+#endif
 
 // A molded transparent rim, a curved reflection and a soft caustic at the
 // bottom edge. All paths are in the caller's coordinate space.

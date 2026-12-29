@@ -2,9 +2,13 @@
 #include "reading-sources.hpp"
 #include "screensaver.hpp"
 #include "phosphor.hpp"
+#ifdef NORAD_QT_RENDER
+#include "qt/gdiplus_qt.hpp"
+#else
 #include <objidl.h>
-#include <type_traits>
 #include <gdiplus.h>
+#endif
+#include <type_traits>
 #include "map-symbols.hpp"
 #include "counter.hpp"
 #include "aero.hpp"
@@ -17,9 +21,10 @@ using namespace Gdiplus;
 RECT ReadingLink::footer() const{
     RECT r=bounds;
     // About one line of text plus padding, including on compact strips.
-    r.top=std::max(r.top,r.bottom-std::clamp((r.bottom-r.top)/7,20L,36L));
+    r.top=std::max<int32_t>(r.top,r.bottom-std::clamp<int32_t>((r.bottom-r.top)/7,20,36));
     return r;
 }
+#if defined(_WIN32) && !defined(NORAD_QT_RENDER)
 void ReadingLink::drawFooter(HDC dc,RECT area,bool hot) const{
     int saved=SaveDC(dc);
     int h=area.bottom-area.top,pad=std::max(4,h/3);
@@ -47,6 +52,7 @@ void ReadingLink::drawFooter(HDC dc,RECT area,bool hot) const{
     RestoreDC(dc,saved);
     DeleteObject(face);
 }
+#endif
 const ReadingLink* Surface::linkAt(POINT p) const{
     for(const auto& link:readingLinks)if(PtInRect(&link.bounds,p))return &link;
     return nullptr;
@@ -189,6 +195,22 @@ void MotionLayer::restore(uint32_t* pixels,int width){
     saved.clear();
 }
 
+#ifdef NORAD_QT_RENDER
+Surface::~Surface()=default;
+bool Surface::resize(Grid next){
+    if(next.cell<=0 || next.columns<1 || next.columns>maxGrid || next.rows<1 || next.rows>maxGrid)return false;
+    if(size==next.cell && grid.columns==next.columns && grid.height()==next.height() && !storage.empty()){
+        grid=next;
+        return true;
+    }
+    motion.clear();titles.clear();readingLinks.clear();
+    grid=next;
+    size=next.cell;
+    storage.assign(size_t(grid.width())*grid.height(),0);
+    pixels=storage.data();
+    return true;
+}
+#else
 Surface::~Surface(){
     if(dc){SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);}
 }
@@ -213,6 +235,7 @@ bool Surface::resize(Grid next){
     bitmap=dib;pixels=static_cast<uint32_t*>(bits);size=next.cell;
     return true;
 }
+#endif
 
 namespace {
 const Color red(255,65,39);

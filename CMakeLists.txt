@@ -43,6 +43,7 @@ set(NORAD_CORE_SOURCES_NEUTRAL
   src/layout.cpp
   src/marine.cpp
   src/map-alerts.cpp
+  src/map-selection.cpp
   src/map_neutral.cpp
   src/parsers.cpp
   src/sensor-model.cpp
@@ -290,7 +291,33 @@ endif()
 if(NORAD_BUILD_QT)
   find_package(Qt6 QUIET COMPONENTS Core Gui Widgets Network)
   if(Qt6_FOUND)
+    # M3: shared HUD/map/screensaver drawing code rendered through the
+    # QPainter-backed GDI+ compatibility surface. NORAD_QT_RENDER is public so
+    # every consumer sees the same Surface/SaverFrame layout.
+    add_library(norad_qt_render STATIC
+      src/qt/gdiplus_qt.cpp
+      src/render.cpp
+      src/map.cpp
+      src/full-map.cpp
+      src/screensaver.cpp
+    )
+    target_compile_definitions(norad_qt_render PUBLIC NORAD_QT_RENDER)
+    if(WIN32)
+      set(NORAD_QT_RENDER_CORE_TARGET norad_core_neutral)
+    else()
+      set(NORAD_QT_RENDER_CORE_TARGET norad_core)
+    endif()
+    target_link_libraries(norad_qt_render PUBLIC
+      ${NORAD_QT_RENDER_CORE_TARGET} Qt6::Core Qt6::Gui Qt6::Widgets)
+    target_include_directories(norad_qt_render PUBLIC
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_options(norad_qt_render PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -finput-charset=UTF-8 -fexec-charset=UTF-8>)
+    set_target_properties(norad_qt_render PROPERTIES AUTOMOC ON)
+
     set(NORAD_QT_SHELL_LIB_SOURCES
+      src/qt/map_canvas.cpp
       src/qt/overlay_widget.cpp
       src/qt/placeholder_windows.cpp
       src/qt/qt_http_client.cpp
@@ -318,7 +345,7 @@ if(NORAD_BUILD_QT)
       set(NORAD_QT_CORE_TARGET norad_core)
     endif()
     add_library(norad_qt_shell STATIC ${NORAD_QT_SHELL_LIB_SOURCES})
-    target_link_libraries(norad_qt_shell PUBLIC ${NORAD_QT_CORE_TARGET} Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
+    target_link_libraries(norad_qt_shell PUBLIC ${NORAD_QT_CORE_TARGET} norad_qt_render Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
     target_include_directories(norad_qt_shell PUBLIC
       ${CMAKE_CURRENT_SOURCE_DIR}/src
       ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
@@ -359,6 +386,17 @@ if(NORAD_BUILD_QT)
       endif()
       add_test(NAME norad_qt_shell_tests COMMAND norad_qt_shell_tests)
       set_tests_properties(norad_qt_shell_tests PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+      add_executable(norad_qt_gdiplus_tests tests/qt_gdiplus_tests.cpp)
+      target_link_libraries(norad_qt_gdiplus_tests PRIVATE norad_qt_render)
+      target_include_directories(norad_qt_gdiplus_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+      target_compile_options(norad_qt_gdiplus_tests PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -finput-charset=UTF-8 -fexec-charset=UTF-8>)
+      add_test(NAME norad_qt_gdiplus_tests COMMAND norad_qt_gdiplus_tests)
+      set_tests_properties(norad_qt_gdiplus_tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endif()
   else()

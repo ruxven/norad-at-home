@@ -1,6 +1,10 @@
 #pragma once
 #include <algorithm>
+#ifdef NORAD_QT_RENDER
+#include "qt/gdiplus_qt.hpp"
+#else
 #include <gdiplus.h>
+#endif
 
 namespace hud {
 // Lift only lettering. The sampled plot palette, fade opacity and font metrics

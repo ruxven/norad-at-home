@@ -1,4 +1,5 @@
 #include "placeholder_windows.hpp"
+#include "map_canvas.hpp"
 #include "qt_util.hpp"
 
 #include <QCloseEvent>
@@ -20,29 +21,18 @@ void PlaceholderDialog::closeEvent(QCloseEvent* event) {
 
 MapPlaceholder::MapPlaceholder(QWidget* parent) : PlaceholderDialog(parent) {
     setWindowTitle(QStringLiteral("NORAD@home — Map"));
-    resize(520, 240);
+    resize(960, 640);
 
     auto* layout = new QVBoxLayout(this);
-    auto* title = new QLabel(QStringLiteral("Map && readings window"), this);
-    QFont titleFont = title->font();
-    titleFont.setBold(true);
-    titleFont.setPointSizeF(titleFont.pointSizeF() + 2.0);
-    title->setFont(titleFont);
-    layout->addWidget(title);
-
-    auto* note = new QLabel(
-        QStringLiteral("Map placeholder. Live readings are refreshing from the Qt shell feeds;\n"
-                       "the full interactive map arrives in a later milestone.\n"
-                       "Use Widget mode to switch back to the click-through desktop HUD overlay."),
-        this);
-    note->setWordWrap(true);
-    layout->addWidget(note);
+    layout->setContentsMargins(8, 8, 8, 8);
+    canvas_ = new MapCanvas(this);
+    layout->addWidget(canvas_, 1);
 
     summary_ = new QLabel(this);
     summary_->setWordWrap(true);
     summary_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    summary_->setMaximumHeight(72);
     layout->addWidget(summary_);
-    layout->addStretch(1);
 
     auto* buttons = new QHBoxLayout();
     widgetMode_ = new QPushButton(QStringLiteral("Widget mode"), this);

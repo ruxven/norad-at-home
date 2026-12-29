@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace hud::qt {
 namespace {
@@ -347,11 +348,47 @@ OverlayWidget::OverlayWidget(QWidget* parent) : QWidget(parent) {
 
 void OverlayWidget::setPlaceholder(const PlaceholderFrame& frame) {
     frame_ = frame;
+    hasFrame_ = false;
     update();
+}
+
+bool OverlayWidget::renderFrame(const Model& model, const Config& config, Tick utc) {
+    frame_.model = &model;
+    frame_.config = &config;
+    frame_.skin = &config.selectedSkin();
+    frame_.utc = utc;
+    frame_.columns = std::max(1, model.layout.grid.columns);
+    frame_.rows = std::max(1, model.layout.grid.rows);
+    frame_.screensaver = false;
+
+    const Grid& grid = model.layout.grid;
+    if (grid.cell <= 0 || grid.columns < 1 || grid.rows < 1) return false;
+    if (!surface_.resize(grid)) return false;
+    surface_.render(model, config);
+    const int w = surface_.grid.width();
+    const int h = surface_.grid.visibleHeight();
+    if (w <= 0 || h <= 0 || !surface_.pixels) return false;
+
+    // Own the presented pixels: Surface keeps a reusable full-grid buffer,
+    // while the overlay only exposes the packed/visible rows. Keeping the
+    // QImage independent also means a later render cannot race Qt's paint.
+    image_ = QImage(w, h, QImage::Format_ARGB32_Premultiplied);
+    if (image_.isNull()) return false;
+    for (int y = 0; y < h; ++y) {
+        std::memcpy(image_.scanLine(y), surface_.pixels + size_t(y) * w, size_t(w) * 4);
+    }
+    hasFrame_ = true;
+    update();
+    return true;
 }
 
 void OverlayWidget::paintEvent(QPaintEvent*) {
     QPainter painter(this);
+    if (hasFrame_ && !image_.isNull()) {
+        painter.setCompositionMode(QPainter::CompositionMode_Source);
+        painter.drawImage(0, 0, image_);
+        return;
+    }
     paintPlaceholder(painter, QSizeF(width(), height()), frame_);
 }
 

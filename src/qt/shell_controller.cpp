@@ -1,4 +1,5 @@
 #include "shell_controller.hpp"
+#include "map_canvas.hpp"
 #include "overlay_widget.hpp"
 #include "placeholder_windows.hpp"
 #include "qt_util.hpp"
@@ -136,6 +137,8 @@ bool ShellController::initialize(const QString& configPath, bool explicitConfig)
     hidden_ = false;
     mapOpen_ = false;
     beforeMapHidden_ = false;
+    mapSelection_ = MapSelectionState{};
+    mapSelectionValid_ = false;
     dirty_ = false;
 
     ensurePlaceholderWindows();
@@ -240,6 +243,11 @@ void ShellController::ensurePlaceholderWindows() {
         mapWindow_->onWidgetMode = [this] { toggleWidgetMode(); };
         mapWindow_->onOpenSettings = [this] { openSettings(); };
         mapWindow_->onOpenAbout = [this] { openAbout(); };
+        if (mapWindow_->mapCanvas()) {
+            mapWindow_->mapCanvas()->setOnResize([this] {
+                if (mapOpen_) updateMap();
+            });
+        }
     }
     if (!settingsWindow_) {
         settingsWindow_ = new SettingsPlaceholder();
@@ -319,14 +327,74 @@ void ShellController::placeOverlay() {
 
 void ShellController::refreshOverlay() {
     if (!overlay_) return;
+    const Tick utc = utcSeconds();
+    if (overlay_->renderFrame(model_, config_, utc)) {
+        // Surface::render packs its own grid; use the presented size so the
+        // overlay crop follows strip rotation and collapse exactly.
+        const int width = overlay_->frameWidth();
+        const int height = overlay_->frameHeight();
+        if (width > 0 && height > 0 && overlay_->size() != QSize(width, height)) {
+            const Screen target = targetScreen();
+            const int edgeMargin = target.work.right > target.work.left
+                ? int((static_cast<long long>(config_.margin) * target.dpi + 48) / 96)
+                : 0;
+            const Rect dest = anchor(target.work, width, height, config_.corner, edgeMargin);
+            overlay_->setGeometry(dest.left, dest.top, width, height);
+        }
+        return;
+    }
     PlaceholderFrame frame;
     frame.model = &model_;
     frame.config = &config_;
     frame.skin = &config_.selectedSkin();
-    frame.utc = utcSeconds();
+    frame.utc = utc;
     frame.columns = std::max(1, model_.layout.grid.columns);
     frame.rows = std::max(1, model_.layout.grid.rows);
     overlay_->setPlaceholder(frame);
+}
+
+Config ShellController::mapConfig() {
+    if (!mapSelectionValid_) {
+        mapSelection_ = MapSelectionState{};
+        mapSelection_.window = true;
+        mapSelection_.home = config_.place;
+        mapSelection_.density = config_.windowDensity;
+        mapSelection_.minutes = config_.windowMinutes;
+        mapSelectionValid_ = true;
+    }
+    // The map window follows the configured home location, but a feed/config
+    // edit must not silently keep an old panned origin or disabled focus.
+    if (mapSelection_.home.name != config_.place.name ||
+        mapSelection_.home.lat != config_.place.lat ||
+        mapSelection_.home.lon != config_.place.lon) {
+        mapSelection_.home = config_.place;
+        mapSelection_.location = {};
+        mapSelection_.newsTown = {};
+        mapSelection_.radius = ManualMap::homeRadius;
+    }
+    if (mapSelection_.focus != Count &&
+        (!mapSelectionSupports(mapSelection_.focus) ||
+         !config_.readingOn(mapSelection_.focus))) {
+        mapSelection_.focus = Count;
+    }
+    MapSelectionState state = mapSelection_;
+    state.window = true;
+    state.density = config_.windowDensity;
+    state.minutes = config_.windowMinutes;
+    if (mapWindow_ && mapWindow_->mapCanvas())
+        state.plotAspect = mapWindow_->mapCanvas()->prepare(state);
+    mapSelection_.plotAspect = state.plotAspect;
+    return mapSelection(config_, state);
+}
+
+void ShellController::updateMap() {
+    if (!mapOpen_ || !mapWindow_ || !mapWindow_->mapCanvas()) return;
+    const Config selected = mapConfig();
+    MapSelectionState state = mapSelection_;
+    state.window = true;
+    state.density = config_.windowDensity;
+    state.minutes = config_.windowMinutes;
+    mapWindow_->mapCanvas()->showSnapshot(model_, selected, state, utcSeconds());
 }
 
 void ShellController::pollSample(const Config& active, Tick now) {
@@ -503,7 +571,8 @@ void ShellController::updateAddress(Sample& sample, const Config& active, Tick n
 void ShellController::updateModel(bool record, bool next) {
     const Tick now = defaultNowMs();
     const Tick utc = utcSeconds();
-    const Config active = config_.active();
+    const bool mapping = mapOpen_;
+    const Config active = mapping ? mapConfig() : config_.active();
     if (record && lastSample_ && now - lastSample_ > 5000) {
         for (auto& history : model_.history) history.clear();
     }
@@ -513,8 +582,21 @@ void ShellController::updateModel(bool record, bool next) {
     updateLaunch(active, now);
     updateClocks(model_, active, utc);
     Sample sample = latestSample_;
-    updateWeather(sample, active, utc);
-    board_.update(model_, active, settings_, now, orbitPath_, hidden_, nullptr);
+    // Weather is a HUD/cache concern, not a map-layer source. The map's
+    // derived config intentionally has non-map readings cleared, so keep
+    // forecast updates on the user's normal active view.
+    const Config weatherView = mapping ? config_.active() : active;
+    updateWeather(sample, weatherView, utc);
+    ReadingSet wall;
+    const ReadingSet* wallPtr = nullptr;
+    if (mapping) {
+        for (int i = 0; i < ReadingEnd; ++i) {
+            const auto id = Metric(i);
+            if (mapSelectionSupports(id) && active.on(id)) wall.set(i);
+        }
+        wallPtr = &wall;
+    }
+    board_.update(model_, active, settings_, now, orbitPath_, hidden_, wallPtr);
     updateAddress(sample, active, now);
     model_.update(active, std::move(sample), now, record, next);
     const bool expanded = model_.layout.grid.capacity() > 1 || model_.customBars(active);
@@ -540,7 +622,8 @@ void ShellController::updateModel(bool record, bool next) {
     model_.strip = std::move(strip);
     if (expanded && changed) model_.arrange(active, now);
     board_.transitions(model_, active, now);
-    refreshOverlay();
+    if (mapping) updateMap();
+    else refreshOverlay();
 }
 
 void ShellController::updateWeather(Sample& sample, const Config& active, Tick utc) {
@@ -607,9 +690,11 @@ void ShellController::change() {
         }
     }
     if (mapOpen_) {
+        // Map mode has its own derived config; recompute selection/home state
+        // and refresh map-aware feed demand before repainting.
+        updateModel(false, false);
         refreshPlaceholderWindows();
         refreshTrayMenu();
-        refreshOverlay();
         updateOverlayVisibility();
         return;
     }
@@ -658,18 +743,28 @@ void ShellController::shutdown() {
 
 void ShellController::openMap() {
     ensurePlaceholderWindows();
-    if (!mapOpen_) beforeMapHidden_ = hidden_;
+    if (!mapOpen_) {
+        beforeMapHidden_ = hidden_;
+        if (!mapSelectionValid_) {
+            mapSelection_ = MapSelectionState{};
+            mapSelection_.window = true;
+            mapSelection_.home = config_.place;
+            mapSelection_.density = config_.windowDensity;
+            mapSelection_.minutes = config_.windowMinutes;
+            mapSelectionValid_ = true;
+        }
+    }
     mapOpen_ = true;
     hidden_ = false;
     if (overlay_) overlay_->hide();
     refreshPlaceholderWindows();
     refreshTrayMenu();
-    refreshOverlay();
     if (mapWindow_) {
         mapWindow_->show();
         mapWindow_->raise();
         mapWindow_->activateWindow();
     }
+    updateModel(false, false);
     updateOverlayVisibility();
 }
 
