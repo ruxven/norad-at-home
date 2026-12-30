@@ -1,5 +1,6 @@
 #include "map-search.hpp"
 #include "vector-tile.hpp"
+#include <cstdint>
 #include <cstring>
 #include <picojson.h>
 #include <sstream>
@@ -816,7 +817,9 @@ void cables(Series& out,Load get,const Place& p,MapArea capacity){
             for(auto& xy:arr(line)){
                 double lat=val(nth(xy,1)),lon=val(nth(xy,0));
                 if(!(std::abs(lat)<=90 && std::abs(lon)<=180))continue;
-                POINT point{static_cast<long>(std::llround(lon*10)),static_cast<long>(std::llround(lat*10))};
+                POINT point{};
+                point.x=static_cast<std::int32_t>(std::llround(lon*10));
+                point.y=static_cast<std::int32_t>(std::llround(lat*10));
                 if(!path.empty() && std::labs(point.x-path.back().x)<12 && std::labs(point.y-path.back().y)<12)continue;
                 path.push_back(point);
                 double miles=distanceMiles(p.lat,p.lon,lat,lon);

@@ -2,6 +2,7 @@
 #include "platform/compression.hpp"
 #include "platform/resources.hpp"
 #include "platform/text.hpp"
+#include <cstdint>
 #include <cstring>
 #include <sstream>
 #include <fstream>
@@ -48,8 +49,13 @@ const vector<vector<POINT>>& continents(){
         while(std::getline(file,line)){
             auto& ring=out.emplace_back();
             for(auto& field:columns(line,'\t')){
-                POINT pt;
-                if(sscanf(field.c_str(),"%ld %ld",&pt.x,&pt.y)==2)ring.push_back(pt);
+                POINT pt{};
+                long x=0,y=0;
+                if(sscanf(field.c_str(),"%ld %ld",&x,&y)==2){
+                    pt.x=static_cast<std::int32_t>(x);
+                    pt.y=static_cast<std::int32_t>(y);
+                    ring.push_back(pt);
+                }
             }
         }
         return out;

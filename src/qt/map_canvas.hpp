@@ -33,6 +33,12 @@ public:
     void showSnapshot(const Model& model, const Config& mapConfig,
                       const MapSelectionState& state, Tick utc);
 
+    // Suspend timer-driven rendering while another view (the saver) is on
+    // screen. While paused, show/resize/timer/snapshot work is deferred.
+    // Resume with setPaused(false) and submit a fresh snapshot.
+    void setPaused(bool paused);
+    bool isPaused() const { return paused_; }
+
     bool hasFrame() const { return hasFrame_; }
     const QImage& frameImage() const { return image_; }
     const MapPicks& picks() const { return picks_; }
@@ -47,7 +53,7 @@ protected:
 
 private:
     void renderFrame();
-    void armTimer();
+    void armTimer(int elapsedMs = 0);
     void ensureTimer();
 
     FullMapView view_;
@@ -59,6 +65,7 @@ private:
     bool hasFrame_ = false;
     bool dirty_ = false;
     bool rendering_ = false;
+    bool paused_ = false;
 };
 
 } // namespace hud::qt

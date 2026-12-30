@@ -15,12 +15,16 @@
 class QAction;
 class QMenu;
 class QSystemTrayIcon;
+class QThread;
 class QTimer;
 
 namespace hud::qt {
 
 class MapPlaceholder;
 class OverlayWidget;
+class SaverWidget;
+class SaverWindow;
+class SaverWorker;
 class SettingsPlaceholder;
 
 // Owns the M2 Qt application state: config load/save, screen placement,
@@ -47,7 +51,11 @@ public:
     void closeMap();
     void openSettings();
     void openAbout();
+    // M3B opens/focuses the modeless saver window. While it is open the
+    // desktop overlay stays hidden and map refreshes pause, preserving their
+    // state for exact restoration on closeSaver().
     void openScreensaverPlaceholder();
+    void closeSaver();
     void toggleWidgetMode();
     void showHud();
     void hideHud();
@@ -79,6 +87,9 @@ public:
     OverlayWidget* overlay() const { return overlay_; }
     MapPlaceholder* mapWindow() const { return mapWindow_; }
     SettingsPlaceholder* settingsWindow() const { return settingsWindow_; }
+    SaverWindow* saverWindow() const { return saverWindow_; }
+    SaverWidget* saverWidget() const { return saverWidget_; }
+    bool saverOpen() const { return saverOpen_; }
     QSystemTrayIcon* tray() const { return tray_; }
     QMenu* trayMenu() const { return menu_; }
     bool trayAvailable() const { return trayAvailable_; }
@@ -92,6 +103,12 @@ public:
 private:
     void buildTray();
     void ensurePlaceholderWindows();
+    void ensureSaverWindow();
+    void startSaverWorker();
+    void stopSaverWorker();
+    void submitSaverFrame();
+    void pollSaverFrame();
+    void handleSaverResize(int width, int height);
     std::vector<Screen> enumerateScreens() const;
     Screen targetScreen() const;
     void updateOverlayVisibility();
@@ -162,6 +179,13 @@ private:
     OverlayWidget* overlay_ = nullptr;
     MapPlaceholder* mapWindow_ = nullptr;
     SettingsPlaceholder* settingsWindow_ = nullptr;
+    SaverWindow* saverWindow_ = nullptr;
+    SaverWidget* saverWidget_ = nullptr;
+    QThread* saverThread_ = nullptr;
+    SaverWorker* saverWorker_ = nullptr;
+    Layout saverSavedLayout_;
+    bool saverOpen_ = false;
+    bool saverWasHidden_ = false;
     QSystemTrayIcon* tray_ = nullptr;
     QMenu* menu_ = nullptr;
     QTimer* tickTimer_ = nullptr;

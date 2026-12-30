@@ -15,6 +15,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 
 option(NORAD_BUILD_TESTS "Build offline test executables" OFF)
 option(NORAD_BUILD_SCREENSHOTS "Build screenshot generator" OFF)
+option(NORAD_BUILD_TIMING "Build the opt-in M3D Qt render timing probe" OFF)
 option(NORAD_BUILD_QT "Build the Qt 6 shell (norad_at_home_qt) when Qt 6 is available" ON)
 if(WIN32)
   option(NORAD_BUILD_WIN32_SHELL "Build the legacy Win32 shell (norad-at-home.exe)" ON)
@@ -322,6 +323,12 @@ if(NORAD_BUILD_QT)
       src/qt/placeholder_windows.cpp
       src/qt/qt_http_client.cpp
       src/qt/qt_paths.cpp
+      src/qt/saver_window.cpp
+      src/qt/saver_window.hpp
+      src/qt/screensaver_widget.cpp
+      src/qt/screensaver_widget.hpp
+      src/qt/screensaver_worker.cpp
+      src/qt/screensaver_worker.hpp
       src/qt/shell_controller.cpp
     )
     set(_norad_qt_shell_abs "")
@@ -371,6 +378,20 @@ if(NORAD_BUILD_QT)
       target_link_options(norad_at_home_qt PRIVATE -static)
     endif()
 
+    if(NORAD_BUILD_TIMING)
+      # M3D: explicit timing evidence, deliberately not a timing-sensitive CTest.
+      add_executable(norad_qt_timing tests/qt_timing.cpp)
+      target_link_libraries(norad_qt_timing PRIVATE norad_qt_shell)
+      target_include_directories(norad_qt_timing PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+      target_compile_options(norad_qt_timing PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -finput-charset=UTF-8 -fexec-charset=UTF-8>)
+      if(WIN32 AND MINGW)
+        target_link_options(norad_qt_timing PRIVATE -static)
+      endif()
+    endif()
+
     if(NORAD_BUILD_TESTS OR NOT WIN32)
       add_executable(norad_qt_shell_tests tests/qt_shell_tests.cpp)
       target_link_libraries(norad_qt_shell_tests PRIVATE norad_qt_shell)
@@ -397,6 +418,25 @@ if(NORAD_BUILD_QT)
         $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -finput-charset=UTF-8 -fexec-charset=UTF-8>)
       add_test(NAME norad_qt_gdiplus_tests COMMAND norad_qt_gdiplus_tests)
       set_tests_properties(norad_qt_gdiplus_tests PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+      # M3C: deterministic synthetic scenes with checked-in references. The
+      # test only writes references with --regenerate or
+      # NORAD_GOLDEN_REGENERATE=1; normal CTest runs are read-only.
+      add_executable(norad_qt_golden_tests tests/qt_golden_tests.cpp)
+      target_link_libraries(norad_qt_golden_tests PRIVATE norad_qt_shell)
+      target_include_directories(norad_qt_golden_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+      target_compile_definitions(norad_qt_golden_tests PRIVATE
+        NORAD_GOLDEN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
+      target_compile_options(norad_qt_golden_tests PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -finput-charset=UTF-8 -fexec-charset=UTF-8>)
+      if(WIN32 AND MINGW)
+        target_link_options(norad_qt_golden_tests PRIVATE -static)
+      endif()
+      add_test(NAME norad_qt_golden_tests COMMAND norad_qt_golden_tests)
+      set_tests_properties(norad_qt_golden_tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endif()
   else()

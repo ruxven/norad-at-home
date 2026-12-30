@@ -3,6 +3,9 @@
 #include "overlay_widget.hpp"
 #include "placeholder_windows.hpp"
 #include "qt_util.hpp"
+#include "saver_window.hpp"
+#include "screensaver_widget.hpp"
+#include "screensaver_worker.hpp"
 
 #include "instruments.hpp"
 #include "platform/platform.hpp"
@@ -15,6 +18,7 @@
 #include <QScreen>
 #include <QStyle>
 #include <QSystemTrayIcon>
+#include <QThread>
 #include <QTimer>
 
 #include <algorithm>
@@ -85,6 +89,11 @@ ShellController::ShellController(QObject* parent) : QObject(parent) {}
 ShellController::~ShellController() {
     if (tickTimer_) tickTimer_->stop();
     if (saveTimer_) saveTimer_->stop();
+    closeSaver();
+    stopSaverWorker();
+    delete saverWindow_;
+    saverWindow_ = nullptr;
+    saverWidget_ = nullptr;
     delete overlay_;
     overlay_ = nullptr;
     delete mapWindow_;
@@ -149,7 +158,7 @@ bool ShellController::initialize(const QString& configPath, bool explicitConfig)
     tickTimer_->setInterval(1000);
     connect(tickTimer_, &QTimer::timeout, this, [this] {
         updateModel(true, false);
-        if (mapOpen_) refreshPlaceholderWindows();
+        if (mapOpen_ && !saverOpen_) refreshPlaceholderWindows();
     });
 
     saveTimer_ = new QTimer(this);
@@ -255,6 +264,17 @@ void ShellController::ensurePlaceholderWindows() {
         settingsWindow_->onOpenMap = [this] { openMap(); };
         settingsWindow_->onOpenAbout = [this] { openAbout(); };
     }
+    ensureSaverWindow();
+}
+
+void ShellController::ensureSaverWindow() {
+    if (saverWindow_) return;
+    saverWindow_ = new SaverWindow();
+    saverWidget_ = saverWindow_->saverWidget();
+    saverWindow_->onClose = [this] { closeSaver(); };
+    saverWindow_->onResize = [this](int width, int height) {
+        handleSaverResize(width, height);
+    };
 }
 
 std::vector<Screen> ShellController::enumerateScreens() const {
@@ -294,7 +314,7 @@ Screen ShellController::targetScreen() const {
 }
 
 void ShellController::placeOverlay() {
-    if (!overlay_) return;
+    if (!overlay_ || saverOpen_) return;
     const auto platform = QGuiApplication::platformName();
     if (platform.startsWith(QLatin1String("wayland")) && !waylandNoticeLogged_) {
         waylandNoticeLogged_ = true;
@@ -326,7 +346,7 @@ void ShellController::placeOverlay() {
 }
 
 void ShellController::refreshOverlay() {
-    if (!overlay_) return;
+    if (!overlay_ || saverOpen_) return;
     const Tick utc = utcSeconds();
     if (overlay_->renderFrame(model_, config_, utc)) {
         // Surface::render packs its own grid; use the presented size so the
@@ -388,7 +408,7 @@ Config ShellController::mapConfig() {
 }
 
 void ShellController::updateMap() {
-    if (!mapOpen_ || !mapWindow_ || !mapWindow_->mapCanvas()) return;
+    if (saverOpen_ || !mapOpen_ || !mapWindow_ || !mapWindow_->mapCanvas()) return;
     const Config selected = mapConfig();
     MapSelectionState state = mapSelection_;
     state.window = true;
@@ -571,8 +591,12 @@ void ShellController::updateAddress(Sample& sample, const Config& active, Tick n
 void ShellController::updateModel(bool record, bool next) {
     const Tick now = defaultNowMs();
     const Tick utc = utcSeconds();
-    const bool mapping = mapOpen_;
-    const Config active = mapping ? mapConfig() : config_.active();
+    // While the saver is open it has its own layout, and its view drives the
+    // model update so the worker sees consistent data. The map is paused (its
+    // state is preserved) until the saver closes, matching the legacy handoff.
+    const bool mapping = mapOpen_ && !saverOpen_;
+    const Config active = saverOpen_ ? config_.saverView()
+                                     : mapping ? mapConfig() : config_.active();
     if (record && lastSample_ && now - lastSample_ > 5000) {
         for (auto& history : model_.history) history.clear();
     }
@@ -582,10 +606,10 @@ void ShellController::updateModel(bool record, bool next) {
     updateLaunch(active, now);
     updateClocks(model_, active, utc);
     Sample sample = latestSample_;
-    // Weather is a HUD/cache concern, not a map-layer source. The map's
-    // derived config intentionally has non-map readings cleared, so keep
-    // forecast updates on the user's normal active view.
-    const Config weatherView = mapping ? config_.active() : active;
+    // Weather is a HUD/cache concern, not a map-layer source. Keep forecast
+    // updates on the user's normal active view: never fetch from the map's
+    // reduced config or the saver's derived display config.
+    const Config weatherView = (mapping || saverOpen_) ? config_.active() : active;
     updateWeather(sample, weatherView, utc);
     ReadingSet wall;
     const ReadingSet* wallPtr = nullptr;
@@ -622,7 +646,8 @@ void ShellController::updateModel(bool record, bool next) {
     model_.strip = std::move(strip);
     if (expanded && changed) model_.arrange(active, now);
     board_.transitions(model_, active, now);
-    if (mapping) updateMap();
+    if (saverOpen_) submitSaverFrame();
+    else if (mapping) updateMap();
     else refreshOverlay();
 }
 
@@ -735,6 +760,7 @@ void ShellController::shutdown() {
     if (tickTimer_) tickTimer_->stop();
     if (saveTimer_) saveTimer_->stop();
     saveNow();
+    closeSaver();
     if (tray_) tray_->hide();
     if (overlay_) overlay_->hide();
     if (mapWindow_) mapWindow_->hide();
@@ -743,6 +769,7 @@ void ShellController::shutdown() {
 
 void ShellController::openMap() {
     ensurePlaceholderWindows();
+    if (saverOpen_) closeSaver();
     if (!mapOpen_) {
         beforeMapHidden_ = hidden_;
         if (!mapSelectionValid_) {
@@ -773,9 +800,22 @@ void ShellController::closeMap() {
     mapOpen_ = false;
     if (mapWindow_) mapWindow_->hide();
     if (!wasOpen) return;
-    hidden_ = config_.windowed || beforeMapHidden_;
-    if (!hidden_) showHud();
-    else updateOverlayVisibility();
+    const bool nextHidden = config_.windowed || beforeMapHidden_;
+    if (saverOpen_) {
+        if (!nextHidden) {
+            // showHud records the post-saver HUD state while the saver keeps
+            // its forced active view until closeSaver().
+            showHud();
+        } else {
+            saverWasHidden_ = true;
+            hidden_ = false;
+            updateOverlayVisibility();
+        }
+    } else {
+        hidden_ = nextHidden;
+        if (!hidden_) showHud();
+        else updateOverlayVisibility();
+    }
     refreshPlaceholderWindows();
     refreshTrayMenu();
 }
@@ -792,6 +832,7 @@ void ShellController::toggleWidgetMode() {
 
 void ShellController::showHud() {
     hidden_ = false;
+    if (saverOpen_) saverWasHidden_ = false;
     if (mapOpen_) {
         mapOpen_ = false;
         if (mapWindow_) mapWindow_->hide();
@@ -805,13 +846,23 @@ void ShellController::showHud() {
 }
 
 void ShellController::hideHud() {
+    if (saverOpen_) {
+        // Keep the saver's active view forced visible; record the HUD state
+        // that closeSaver() should restore.
+        saverWasHidden_ = true;
+        hidden_ = false;
+        updateOverlayVisibility();
+        refreshTrayMenu();
+        return;
+    }
     hidden_ = true;
     updateOverlayVisibility();
     refreshTrayMenu();
 }
 
 void ShellController::toggleHud() {
-    if (hidden_) showHud();
+    const bool hudHidden = saverOpen_ ? saverWasHidden_ : hidden_;
+    if (hudHidden) showHud();
     else hideHud();
 }
 
@@ -862,18 +913,133 @@ void ShellController::openAbout() {
 }
 
 void ShellController::openScreensaverPlaceholder() {
-    auto* box = new QMessageBox(QMessageBox::Information,
-                                translated(config_, L"Screensaver"),
-                                QStringLiteral("The Qt screen saver arrives in M5."),
-                                QMessageBox::Ok, nullptr);
-    box->setAttribute(Qt::WA_DeleteOnClose, true);
-    box->setModal(false);
-    box->show();
+    ensureSaverWindow();
+    if (!saverWindow_ || !saverWidget_) return;
+    if (saverOpen_) {
+        saverWindow_->show();
+        saverWindow_->raise();
+        saverWindow_->activateWindow();
+        saverWindow_->setFocus(Qt::OtherFocusReason);
+        return;
+    }
+
+    // Keep the normal desktop layout aside for exact restoration. The saver
+    // gets its own layout with the wall grid and the preserved hold/focus
+    // state, exactly like the legacy saver handoff.
+    saverWasHidden_ = hidden_;
+    // Saver rendering is an active view even when the desktop HUD was hidden;
+    // restore the prior visibility on close unless an explicit HUD/map action
+    // updated it while the saver was open.
+    hidden_ = false;
+    saverSavedLayout_ = std::move(model_.layout);
+    model_.layout = Layout{};
+    saverWindow_->setWindowTitle(translated(config_, L"Screensaver"));
+    saverWindow_->resize(960, 540);
+    saverWidget_->setGeometry(saverWindow_->rect());
+    model_.layout.grid = SaverFrame::gridFor(saverWidget_->width(), saverWidget_->height());
+    model_.layout.held = saverSavedLayout_.held;
+    model_.layout.focus = saverSavedLayout_.focus;
+
+    startSaverWorker();
+    saverOpen_ = true;
+    if (mapWindow_ && mapWindow_->mapCanvas())
+        mapWindow_->mapCanvas()->setPaused(true);
+    saverWindow_->show();
+    saverWindow_->raise();
+    saverWindow_->activateWindow();
+    saverWindow_->setFocus(Qt::OtherFocusReason);
+    updateOverlayVisibility();
+
+    // Populate/arrange the saver layout and submit the first snapshot after
+    // the worker thread is running.
+    updateModel(false, false);
+}
+
+void ShellController::closeSaver() {
+    if (!saverOpen_ && !saverWorker_ && !saverThread_) return;
+    const bool wasOpen = saverOpen_;
+    saverOpen_ = false;
+    stopSaverWorker();
+    if (saverWidget_) saverWidget_->clearFrame();
+    if (saverWindow_) saverWindow_->hide();
+    if (!wasOpen) return;
+
+    model_.layout = std::move(saverSavedLayout_);
+    saverSavedLayout_ = Layout{};
+    hidden_ = saverWasHidden_;
+    // The saver used a different grid/configuration and may have run long
+    // enough for the saved normal deadlines to expire. Match legacy endSaver:
+    // restart normal cadence before placement and the first normal update.
+    model_.layout.settle(defaultNowMs());
+    if (mapWindow_ && mapWindow_->mapCanvas())
+        mapWindow_->mapCanvas()->setPaused(false);
+    updateOverlayVisibility();
+    if (mapOpen_) {
+        updateMap();
+    } else {
+        // Corner/monitor changes made while the saver was open were ignored by
+        // placeOverlay(), so reapply placement now. placeOverlay() also refreshes
+        // with the normal active config; the update below recomputes derived
+        // strips/visibility before the next paint instead of one tick later.
+        placeOverlay();
+        if (!hidden_) updateModel(false, false);
+    }
+    refreshPlaceholderWindows();
+    refreshTrayMenu();
+}
+
+void ShellController::startSaverWorker() {
+    stopSaverWorker();
+    saverThread_ = new QThread(this);
+    saverWorker_ = new SaverWorker();
+    saverWorker_->moveToThread(saverThread_);
+    connect(saverWorker_, &SaverWorker::frameReady, this,
+            [this] { pollSaverFrame(); }, Qt::QueuedConnection);
+    saverThread_->start();
+}
+
+void ShellController::stopSaverWorker() {
+    if (saverWorker_) {
+        disconnect(saverWorker_, nullptr, this, nullptr);
+        saverWorker_->cancel();
+        if (saverThread_) {
+            saverThread_->quit();
+            saverThread_->wait();
+        }
+        delete saverWorker_;
+        saverWorker_ = nullptr;
+    }
+    if (saverThread_) {
+        delete saverThread_;
+        saverThread_ = nullptr;
+    }
+}
+
+void ShellController::submitSaverFrame() {
+    if (!saverOpen_ || !saverWorker_ || !saverWidget_) return;
+    const int width = saverWidget_->width();
+    const int height = saverWidget_->height();
+    if (width <= 0 || height <= 0) return;
+    const Config view = config_.saverView();
+    saverWorker_->submit(model_, view, width, height, utcSeconds(), view.animate);
+}
+
+void ShellController::pollSaverFrame() {
+    if (!saverOpen_ || !saverWorker_ || !saverWidget_) return;
+    SaverImage image;
+    if (saverWorker_->takeFrame(image)) saverWidget_->presentFrame(image);
+}
+
+void ShellController::handleSaverResize(int width, int height) {
+    if (!saverOpen_ || width <= 0 || height <= 0) return;
+    model_.layout.grid = SaverFrame::gridFor(width, height);
+    model_.arrange(config_.saverView());
+    submitSaverFrame();
 }
 
 void ShellController::updateOverlayVisibility() {
     if (!overlay_) return;
-    if (!hidden_ && !mapOpen_) {
+    if (!hidden_ && !mapOpen_ && !saverOpen_) {
         overlay_->show();
     } else {
         overlay_->hide();
@@ -881,7 +1047,7 @@ void ShellController::updateOverlayVisibility() {
 }
 
 bool ShellController::overlayVisible() const {
-    return overlay_ && overlay_->isVisible() && !hidden_ && !mapOpen_;
+    return overlay_ && overlay_->isVisible() && !hidden_ && !mapOpen_ && !saverOpen_;
 }
 
 void ShellController::refreshPlaceholderWindows() {
@@ -899,11 +1065,12 @@ QString ShellController::placeholderSummary() const {
                  .arg(translated(config_, corners[std::clamp(config_.corner, 0, 3)]))
                  .arg(config_.margin)
                  .arg(config_.scale);
+    const bool hudHidden = saverOpen_ ? saverWasHidden_ : hidden_;
     lines << QStringLiteral("Columns: %1  ·  rows: %2  ·  windowed map: %3  ·  HUD hidden: %4")
                  .arg(config_.columns)
                  .arg(config_.rows)
                  .arg(config_.windowed ? QStringLiteral("yes") : QStringLiteral("no"))
-                 .arg(hidden_ ? QStringLiteral("yes") : QStringLiteral("no"));
+                 .arg(hudHidden ? QStringLiteral("yes") : QStringLiteral("no"));
     lines << QStringLiteral("Monitor: %1").arg(displayId_.isEmpty() ? QStringLiteral("(auto)") : displayId_);
     lines << QStringLiteral("Skin: %1  ·  language: %2")
                  .arg(toQString(config_.selectedSkin().name), toQString(config_.locale().name));
@@ -956,8 +1123,9 @@ void ShellController::refreshTrayMenu() {
     }
     if (nextAction_) nextAction_->setVisible(showWidgetActions);
     if (hideAction_) {
+        const bool hudHidden = saverOpen_ ? saverWasHidden_ : hidden_;
         hideAction_->setVisible(showWidgetActions);
-        hideAction_->setText(translated(config_, hidden_ ? L"S&how HUD" : L"H&ide HUD"));
+        hideAction_->setText(translated(config_, hudHidden ? L"S&how HUD" : L"H&ide HUD"));
     }
     updateTrayTooltip();
 }

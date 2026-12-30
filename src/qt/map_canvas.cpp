@@ -22,8 +22,9 @@ void MapCanvas::ensureTimer() {
     if (timer_) return;
     timer_ = new QTimer(this);
     timer_->setSingleShot(true);
+    timer_->setTimerType(Qt::PreciseTimer);
     connect(timer_, &QTimer::timeout, this, [this] {
-        if (!isVisible()) return;
+        if (paused_ || !isVisible()) return;
         if (dirty_ || view_.animating()) renderFrame();
         else armTimer();
     });
@@ -52,6 +53,7 @@ double MapCanvas::plotAspect() const {
 
 void MapCanvas::showSnapshot(const Model& model, const Config& mapConfig,
                              const MapSelectionState& state, Tick utc) {
+    if (paused_) return;
     prepare(state);
     if (view_.width < 64 || view_.height < 64) return;
     const Tick now = defaultNowMs();
@@ -61,10 +63,21 @@ void MapCanvas::showSnapshot(const Model& model, const Config& mapConfig,
     else armTimer();
 }
 
+void MapCanvas::setPaused(bool paused) {
+    if (paused_ == paused) return;
+    paused_ = paused;
+    if (paused_) {
+        if (timer_) timer_->stop();
+        return;
+    }
+    if (isVisible()) armTimer();
+}
+
 void MapCanvas::renderFrame() {
-    if (rendering_ || !isVisible()) return;
+    if (paused_ || rendering_ || !isVisible()) return;
     if (view_.width < 64 || view_.height < 64) return;
     rendering_ = true;
+    const auto renderStarted = std::chrono::steady_clock::now();
     const Tick now = defaultNowMs();
     view_.paint(pixels_, now, &picks_);
     // The windowed renderer writes RGB with zero alpha. The HUD/screensaver
@@ -82,15 +95,21 @@ void MapCanvas::renderFrame() {
     dirty_ = false;
     rendering_ = false;
     update();
-    armTimer();
+    const auto renderMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - renderStarted).count();
+    armTimer(int(renderMs));
 }
 
-void MapCanvas::armTimer() {
-    if (!timer_ || !isVisible()) return;
+void MapCanvas::armTimer(int elapsedMs) {
+    if (!timer_ || paused_ || !isVisible()) return;
     int intervalMs = std::max(1, (view_.frameInterval() + 500) / 1000);
     // A static map has no reason to repaint at animation cadence. Feed/config
     // snapshots call showSnapshot(), which marks the canvas dirty.
     if (!dirty_ && !view_.animating()) intervalMs = std::max(intervalMs, 250);
+    // frameInterval() is a start-to-start cadence, not an idle delay after
+    // rendering. Subtract the work just completed to avoid slowing animation
+    // by the render cost on every frame.
+    if (elapsedMs > 0) intervalMs = std::max(1, intervalMs - elapsedMs);
     timer_->start(intervalMs);
 }
 
@@ -104,12 +123,17 @@ void MapCanvas::paintEvent(QPaintEvent* event) {
 void MapCanvas::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
     dirty_ = true;
+    if (paused_) return;
     if (onResize_) onResize_();
     else if (isVisible()) armTimer();
 }
 
 void MapCanvas::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
+    if (paused_) {
+        dirty_ = true;
+        return;
+    }
     if (dirty_ || !hasFrame_) {
         if (onResize_) onResize_();
         else if (view_.width >= 64 && view_.height >= 64) renderFrame();

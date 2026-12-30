@@ -3,11 +3,15 @@
 #include "qt/map_canvas.hpp"
 #include "qt/overlay_widget.hpp"
 #include "qt/placeholder_windows.hpp"
+#include "qt/saver_window.hpp"
+#include "qt/screensaver_widget.hpp"
+#include "qt/screensaver_worker.hpp"
 #include "qt/shell_controller.hpp"
 #include "qt/qt_util.hpp"
 #include "qt/qt_http_client.hpp"
 #include "qt/qt_paths.hpp"
 #include "platform/platform.hpp"
+#include "instruments.hpp"
 
 #include <QAction>
 #include <QApplication>
@@ -16,7 +20,9 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
 #include <QMenu>
+#include <QPainter>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QLocale>
@@ -24,12 +30,19 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QThread>
+#include <QTimer>
 #include <QUrl>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <string>
+#include <vector>
 
 using namespace hud;
 using namespace hud::qt;
@@ -72,6 +85,239 @@ bool waitFor(const std::function<bool()>& predicate, int timeoutMs) {
     }
     return predicate();
 }
+
+void pumpFor(int ms) {
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < ms) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        QThread::msleep(5);
+    }
+}
+
+bool samePanel(const Panel& a, const Panel& b) {
+    return a.focus == b.focus && a.meter == b.meter && a.graph == b.graph &&
+           a.side == b.side && a.auxiliary == b.auxiliary &&
+           a.details.size() == b.details.size() && a.flip == b.flip &&
+           a.bands == b.bands && a.launch == b.launch && a.music == b.music &&
+           a.cooling == b.cooling && a.network == b.network &&
+           a.timeBar == b.timeBar && a.innerLeft == b.innerLeft &&
+           a.innerRight == b.innerRight && a.shift == b.shift &&
+           a.compact == b.compact && a.widePlot == b.widePlot &&
+           std::equal(a.details.begin(), a.details.end(), b.details.begin(),
+                      [](const Panel::Detail& x, const Panel::Detail& y) {
+                          return x.title == y.title && x.value == y.value &&
+                                 x.unit == y.unit && x.instant == y.instant &&
+                                 x.withDate == y.withDate;
+                      });
+}
+
+bool sameLayout(const Layout& a, const Layout& b) {
+    if (!samePanel(a, b)) return false;
+    if (a.queue != b.queue || a.preview != b.preview ||
+        a.previewUntil != b.previewUntil || a.held != b.held ||
+        a.manuallyPlaced != b.manuallyPlaced) return false;
+    if (a.grid.cell != b.grid.cell || a.grid.columns != b.grid.columns ||
+        a.grid.rows != b.grid.rows || a.grid.corner != b.grid.corner ||
+        a.grid.usedRows != b.grid.usedRows || a.grid.usedBars != b.grid.usedBars ||
+        a.grid.lowerOnly != b.grid.lowerOnly ||
+        a.grid.dashboardHeight != b.grid.dashboardHeight ||
+        a.grid.stacks.strips != b.grid.stacks.strips ||
+        a.grid.stacks.before != b.grid.stacks.before) return false;
+    if (a.panels.size() != b.panels.size() || a.strips.size() != b.strips.size())
+        return false;
+    for (size_t i = 0; i < a.panels.size(); ++i)
+        if (!samePanel(a.panels[i], b.panels[i])) return false;
+    for (size_t i = 0; i < a.strips.size(); ++i)
+        if (!samePanel(a.strips[i], b.strips[i])) return false;
+    return a.sources == b.sources && a.companions == b.companions &&
+           a.order == b.order && a.stripOrder == b.stripOrder &&
+           a.reversed == b.reversed && a.cycleSlot == b.cycleSlot &&
+           a.preferGraph == b.preferGraph && a.overflow == b.overflow &&
+           a.overflowStep == b.overflowStep && a.rotationSeed == b.rotationSeed &&
+           a.nextBar == b.nextBar && a.intervalSeconds == b.intervalSeconds &&
+           a.lastMove == b.lastMove;
+    // stripAt/stackAt/sideAt/quietUntil/moveAt/focusAt/graphAt/meterAt are
+    // cadence deadlines, not persistent arrangement. closeSaver() deliberately
+    // settles them; testSaverCloseRestoresPlacementAndNormalState checks that
+    // they restart in the future after the saver closes.
+}
+
+bool imageOpaqueAndVaried(const QImage& image) {
+    if (image.isNull() || image.width() <= 0 || image.height() <= 0) return false;
+    const QRgb first = image.pixel(0, 0);
+    bool varied = false;
+    for (int y = 0; y < image.height(); ++y) {
+        const auto* row = reinterpret_cast<const QRgb*>(image.constScanLine(y));
+        for (int x = 0; x < image.width(); ++x) {
+            if (qAlpha(row[x]) != 255) return false;
+            if (row[x] != first) varied = true;
+        }
+    }
+    return varied;
+}
+
+bool imageHasContent(const QImage& image) {
+    if (image.isNull() || image.width() <= 0 || image.height() <= 0) return false;
+    const QImage rgb = image.format() == QImage::Format_RGB32
+        ? image
+        : image.convertToFormat(QImage::Format_RGB32);
+    const QRgb first = rgb.pixel(0, 0);
+    bool nonBlack = false;
+    bool varied = false;
+    for (int y = 0; y < rgb.height(); ++y) {
+        const auto* row = reinterpret_cast<const QRgb*>(rgb.constScanLine(y));
+        for (int x = 0; x < rgb.width(); ++x) {
+            if (row[x] != first) varied = true;
+            if ((row[x] & 0x00ffffffu) != 0) nonBlack = true;
+        }
+    }
+    return nonBlack && varied;
+}
+
+bool sameImageBytes(const QImage& a, const QImage& b) {
+    if (a.size() != b.size() || a.format() != b.format()) return false;
+    for (int y = 0; y < a.height(); ++y) {
+        if (std::memcmp(a.constScanLine(y), b.constScanLine(y),
+                        std::size_t(a.width()) * sizeof(QRgb)) != 0)
+            return false;
+    }
+    return true;
+}
+
+int differingPixels(const QImage& a, const QImage& b) {
+    if (a.size() != b.size()) return -1;
+    int count = 0;
+    for (int y = 0; y < a.height(); ++y) {
+        const auto* ar = reinterpret_cast<const QRgb*>(a.constScanLine(y));
+        const auto* br = reinterpret_cast<const QRgb*>(b.constScanLine(y));
+        for (int x = 0; x < a.width(); ++x)
+            if (ar[x] != br[x]) ++count;
+    }
+    return count;
+}
+
+QImage scaledBaseline(const QImage& source, const QSize& size) {
+    QImage out(size, QImage::Format_RGB32);
+    out.fill(Qt::black);
+    QPainter p(&out);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    p.drawImage(QRect(QPoint(0, 0), size), source);
+    return out;
+}
+
+bool saverImageHasContent(const SaverImage& image) {
+    if (image.width <= 0 || image.height <= 0 ||
+        image.pixels.size() < std::size_t(image.width) * std::size_t(image.height))
+        return false;
+    const uint32_t first = image.pixels[0] & 0x00ffffffu;
+    bool nonBlack = false;
+    bool varied = false;
+    for (std::size_t i = 0; i < std::size_t(image.width) * std::size_t(image.height); ++i) {
+        const uint32_t rgb = image.pixels[i] & 0x00ffffffu;
+        if (rgb != 0) nonBlack = true;
+        if (rgb != first) varied = true;
+    }
+    return nonBlack && varied;
+}
+
+int threadObjectCount(const ShellController& controller) {
+    return controller.findChildren<QThread*>().size();
+}
+
+Config offlineSaverConfig() {
+    Config config;
+    config.windowed = false;
+    config.scale = 100;
+    config.columns = 1;
+    config.rows = 1;
+    config.animate = false;
+    config.fullMap = false;
+    config.setAllReadings(false);
+    config.setReading(Cpu, true);
+    config.setReading(Ram, true);
+    config.setReading(Clock, true);
+    return config;
+}
+
+Model fixedSaverModel(const Config& config, int width, int height, Tick utc) {
+    Model model;
+    model.viewUtc = utc;
+    model.sample[Cpu].title = L"CPU LOAD";
+    model.sample[Cpu].digits = L"23";
+    model.sample[Cpu].unit = L"%";
+    model.sample[Cpu].percent = 23;
+    model.sample[Cpu].value = 23;
+    model.sample[Ram].title = L"MEMORY";
+    model.sample[Ram].digits = L"4.2";
+    model.sample[Ram].unit = L"GB";
+    model.sample[Ram].percent = 55;
+    model.sample[Ram].value = 55;
+    model.layout.grid = SaverFrame::gridFor(width, height);
+    model.arrange(config);
+    model.layout.grid.pack(model, config);
+    return model;
+}
+
+Model fullMapSaverModel(const Config& config, Tick utc) {
+    Model model;
+    model.viewUtc = utc;
+    model.air.select(config.place);
+    model.air.feed.ok = true;
+    model.air.stamp = utc;
+    model.air.feed.planes.push_back(Flight{L"FLY", 18, 90, 90, 2100, 130, 0});
+    auto& plane = model.air.feed.planes.back();
+    plane.address = 0x123456;
+    plane.age = 0;
+    model.layout.grid = SaverFrame::gridFor(640, 480);
+    model.arrange(config);
+    model.layout.grid.pack(model, config);
+    return model;
+}
+
+struct WorkerFixture {
+    QThread thread;
+    SaverWorker* worker = nullptr;
+    std::shared_ptr<std::atomic<int>> ready =
+        std::make_shared<std::atomic<int>>(0);
+    bool joined = false;
+
+    WorkerFixture() {
+        worker = new SaverWorker;
+        worker->moveToThread(&thread);
+        QObject::connect(worker, &SaverWorker::frameReady, QCoreApplication::instance(),
+                         [count = ready] {
+                             count->fetch_add(1, std::memory_order_relaxed);
+                         }, Qt::QueuedConnection);
+        thread.start();
+    }
+
+    ~WorkerFixture() {
+        if (worker) stop();
+    }
+
+    int readyCount() const {
+        return ready->load(std::memory_order_relaxed);
+    }
+
+    bool waitReadyCount(int count, int timeoutMs) {
+        return waitFor([&] {
+            return ready->load(std::memory_order_relaxed) >= count;
+        }, timeoutMs);
+    }
+
+    bool stop() {
+        if (!worker) return joined;
+        worker->cancel();
+        thread.quit();
+        joined = thread.wait(10000);
+        if (joined) {
+            delete worker;
+            worker = nullptr;
+        }
+        return joined;
+    }
+};
 
 bool testOverlayPlacementAndConfigRoundTrip() {
     const auto root = tempRoot("config");
@@ -707,6 +953,915 @@ bool testShellWeatherFetchAndCache() {
     return true;
 }
 
+bool testSaverSnapshotIsolation() {
+    Model model;
+    Config config;
+    config.brightness = 67;
+    auto jovian = std::make_shared<JovianView>();
+    jovian->lat = 12.5;
+    jovian->lon = -3.25;
+    jovian->tracked = true;
+    auto station = std::make_shared<StationView>();
+    station->id = 25544;
+    station->altitudeKm = 400.0;
+    auto sky = std::make_shared<StarView>();
+    sky->sunAltitude = 3.25;
+    sky->stars.push_back({0.25f, -0.5f, 1.5f});
+    model.instruments[Juno].jovian = jovian;
+    model.instruments[Iss].station = station;
+    model.instruments[StarChart].sky = sky;
+    model.instruments[Cpu].headline = L"CPU LOAD";
+    model.instruments[Satellites].station = nullptr;
+    model.instruments[Planets].sky = nullptr;
+    model.instruments[Moon].jovian = nullptr;
+
+    const Tick utc = 1'700'000'000;
+    SaverSnapshot snapshot(model, config, 320, 240, utc, true);
+    const auto& detached = snapshot.model.instruments;
+    CHECK(detached.at(Juno).jovian != nullptr);
+    CHECK(detached.at(Juno).jovian.get() != jovian.get());
+    CHECK(detached.at(Iss).station != nullptr);
+    CHECK(detached.at(Iss).station.get() != station.get());
+    CHECK(detached.at(StarChart).sky != nullptr);
+    CHECK(detached.at(StarChart).sky.get() != sky.get());
+
+    // Mutating or resetting the original shared state cannot affect the queued snapshot.
+    jovian->lat = -99.0;
+    jovian->tracked = false;
+    station->altitudeKm = 1.0;
+    station->id = 1;
+    sky->sunAltitude = -50.0;
+    sky->stars.clear();
+    model.instruments[Juno].jovian.reset();
+    model.instruments[Iss].station.reset();
+    model.instruments[StarChart].sky.reset();
+
+    CHECK(detached.at(Juno).jovian->lat == 12.5);
+    CHECK(detached.at(Juno).jovian->lon == -3.25);
+    CHECK(detached.at(Juno).jovian->tracked);
+    CHECK(detached.at(Iss).station->id == 25544);
+    CHECK(detached.at(Iss).station->altitudeKm == 400.0);
+    CHECK(detached.at(StarChart).sky->sunAltitude == 3.25);
+    CHECK(detached.at(StarChart).sky->stars.size() == 1);
+    CHECK(detached.at(StarChart).sky->stars.front().mag == 1.5f);
+
+    // Null and absent pointers stay safe.
+    CHECK(detached.at(Satellites).station == nullptr);
+    CHECK(detached.at(Planets).sky == nullptr);
+    CHECK(detached.at(Moon).jovian == nullptr);
+    CHECK(detached.at(Cpu).headline == L"CPU LOAD");
+    CHECK(detached.at(Cpu).jovian == nullptr && detached.at(Cpu).station == nullptr &&
+          detached.at(Cpu).sky == nullptr);
+    CHECK(snapshot.width == 320 && snapshot.height == 240);
+    CHECK(snapshot.utc == utc && snapshot.live && snapshot.config.brightness == 67);
+
+    Model emptyModel;
+    SaverSnapshot emptySnapshot(emptyModel, config, 64, 64, utc + 1, false);
+    CHECK(emptySnapshot.model.instruments.empty());
+    CHECK(emptySnapshot.width == 64 && emptySnapshot.height == 64);
+    CHECK(emptySnapshot.utc == utc + 1 && !emptySnapshot.live);
+
+    Model nullModel;
+    nullModel.instruments[Juno].jovian = nullptr;
+    nullModel.instruments[Iss].station = nullptr;
+    nullModel.instruments[StarChart].sky = nullptr;
+    SaverSnapshot nullSnapshot(nullModel, config, 10, 20, utc + 2, false);
+    CHECK(nullSnapshot.model.instruments.at(Juno).jovian == nullptr);
+    CHECK(nullSnapshot.model.instruments.at(Iss).station == nullptr);
+    CHECK(nullSnapshot.model.instruments.at(StarChart).sky == nullptr);
+    return true;
+}
+
+bool testSaverWorkerRenderHandoffAndReopen() {
+    const Tick utc = 1'700'000'000;
+    Config base = offlineSaverConfig();
+    base.brightness = 91;
+    constexpr int W = 224, H = 160;
+    Model model = fixedSaverModel(base, W, H, utc);
+
+    WorkerFixture fixture;
+    CHECK(fixture.worker != nullptr);
+    fixture.worker->submit(model, base, W, H, utc, true);
+    CHECK(fixture.waitReadyCount(1, 15000));
+    // Non-animating defaults stay inert while the worker is live.
+    CHECK(!fixture.worker->animating());
+    CHECK(fixture.worker->frameIntervalUs() == 0);
+
+    SaverImage first;
+    CHECK(fixture.worker->takeFrame(first));
+    CHECK(first.width == W && first.height == H);
+    CHECK(first.pixels.size() == std::size_t(W) * std::size_t(H));
+    CHECK(first.brightness == 91);
+    CHECK(saverImageHasContent(first));
+    SaverImage none;
+    CHECK(!fixture.worker->takeFrame(none));
+    CHECK(none.width == 0 && none.height == 0 && none.pixels.empty());
+
+    // A completed frame applies backpressure; replacing a pending snapshot
+    // keeps only the newest request for the next handoff.
+    Config oldConfig = base;
+    oldConfig.brightness = 45;
+    Model oldModel = fixedSaverModel(oldConfig, 288, 176, utc + 1);
+    const int beforeOld = fixture.readyCount();
+    fixture.worker->submit(oldModel, oldConfig, 288, 176, utc + 1, true);
+    CHECK(fixture.waitReadyCount(beforeOld + 1, 15000));
+    const int blockedCount = fixture.readyCount();
+
+    Config pendingConfig = base;
+    pendingConfig.brightness = 42;
+    Model pendingModel = fixedSaverModel(pendingConfig, 160, 120, utc + 2);
+    Config latestConfig = base;
+    latestConfig.brightness = 73;
+    Model latestModel = fixedSaverModel(latestConfig, 256, 192, utc + 3);
+    fixture.worker->submit(pendingModel, pendingConfig, 160, 120, utc + 2, true);
+    fixture.worker->submit(latestModel, latestConfig, 256, 192, utc + 3, true);
+    pumpFor(250);
+    CHECK(fixture.readyCount() == blockedCount);
+
+    SaverImage oldFrame;
+    CHECK(fixture.worker->takeFrame(oldFrame));
+    CHECK(oldFrame.width == 288 && oldFrame.height == 176 && oldFrame.brightness == 45);
+    CHECK(fixture.waitReadyCount(blockedCount + 1, 15000));
+    SaverImage latestFrame;
+    CHECK(fixture.worker->takeFrame(latestFrame));
+    CHECK(latestFrame.width == 256 && latestFrame.height == 192);
+    CHECK(latestFrame.brightness == 73);
+    CHECK(latestFrame.pixels.size() == std::size_t(256) * std::size_t(192));
+    CHECK(saverImageHasContent(latestFrame));
+    CHECK(!fixture.worker->takeFrame(none));
+    CHECK(none.width == 0 && none.pixels.empty());
+
+    // Cancellation clears the completed slot and ignores later submissions.
+    fixture.worker->cancel();
+    CHECK(fixture.worker->cancelled());
+    SaverImage afterCancel;
+    CHECK(!fixture.worker->takeFrame(afterCancel));
+    fixture.worker->submit(latestModel, latestConfig, 128, 128, utc + 9, true);
+    CHECK(fixture.stop());
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+
+    // Reopen-style cycles build fresh worker/thread pairs with no stale frame.
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        WorkerFixture reopened;
+        Config cycleConfig = offlineSaverConfig();
+        cycleConfig.brightness = 61 + cycle;
+        const int cw = 192 + cycle * 32;
+        const int ch = 144 + cycle * 16;
+        Model cycleModel = fixedSaverModel(cycleConfig, cw, ch, utc + 20 + cycle);
+        reopened.worker->submit(cycleModel, cycleConfig, cw, ch, utc + 20 + cycle, true);
+        CHECK(reopened.waitReadyCount(1, 15000));
+        SaverImage image;
+        CHECK(reopened.worker->takeFrame(image));
+        CHECK(image.width == cw && image.height == ch);
+        CHECK(image.brightness == 61 + cycle);
+        CHECK(image.pixels.size() == std::size_t(cw) * std::size_t(ch));
+        CHECK(saverImageHasContent(image));
+        SaverImage stale;
+        CHECK(!reopened.worker->takeFrame(stale));
+        CHECK(reopened.stop());
+    }
+    return true;
+}
+
+bool testSaverWorkerCancellationAndJoin() {
+    const Tick utc = 1'700'000'000;
+    Config heavyConfig;
+    heavyConfig.setAllReadings(true);
+    heavyConfig.brightness = 100;
+    Model heavyModel = fixedSaverModel(heavyConfig, 3840, 2160, utc);
+    Config lightConfig = offlineSaverConfig();
+    lightConfig.brightness = 77;
+    Model lightModel = fixedSaverModel(lightConfig, 320, 240, utc);
+
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        QThread thread;
+        auto* worker = new SaverWorker;
+        auto ready = std::make_shared<std::atomic<int>>(0);
+        worker->moveToThread(&thread);
+        QObject::connect(worker, &SaverWorker::frameReady, QCoreApplication::instance(),
+                         [count = ready] {
+                             count->fetch_add(1, std::memory_order_relaxed);
+                         }, Qt::QueuedConnection);
+        thread.start();
+        if (cycle == 0) {
+            // Cancel while a large render is in flight.
+            worker->submit(heavyModel, heavyConfig, 3840, 2160, utc, true);
+            QThread::msleep(20);
+        } else if (cycle == 1) {
+            // Cancel after a completed frame has been published to the slot.
+            worker->submit(lightModel, lightConfig, 320, 240, utc, true);
+            CHECK(waitFor([&] { return ready->load() >= 1; }, 15000));
+        }
+        QElapsedTimer stopClock;
+        stopClock.start();
+        worker->cancel();
+        CHECK(worker->cancelled());
+        SaverImage discarded;
+        CHECK(!worker->takeFrame(discarded));
+        worker->submit(heavyModel, heavyConfig, 128, 128, utc + 1, true);
+        thread.quit();
+        const bool joined = thread.wait(5000);
+        CHECK(joined);
+        CHECK(stopClock.elapsed() < 5000);
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        CHECK(!worker->takeFrame(discarded));
+        delete worker;
+    }
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    return true;
+}
+
+bool testSaverWorkerFullMapPacing() {
+    const Tick utc = 1'700'000'000;
+    Config config;
+    config.fullMap = true;
+    config.animate = true;
+    config.scale = 100;
+    config.setAllReadings(false);
+    config.setReading(Aircraft, true);
+    Model model = fullMapSaverModel(config, utc);
+
+    struct PacingState {
+        std::atomic<bool> alive{true};
+        std::vector<qint64> times;
+        std::vector<int> intervals;
+        std::vector<bool> animating;
+        int frames = 0;
+        int invalid = 0;
+        int empty = 0;
+    };
+    auto state = std::make_shared<PacingState>();
+    auto clock = std::make_shared<QElapsedTimer>();
+    clock->start();
+    QThread thread;
+    auto* worker = new SaverWorker;
+    worker->moveToThread(&thread);
+    QObject::connect(worker, &SaverWorker::frameReady, QCoreApplication::instance(),
+                     [worker, state, clock] {
+                         if (!state->alive.load(std::memory_order_acquire)) return;
+                         SaverImage image;
+                         if (!worker->takeFrame(image)) return;
+                         state->times.push_back(clock->elapsed());
+                         state->intervals.push_back(worker->frameIntervalUs());
+                         state->animating.push_back(worker->animating());
+                         if (image.width != 640 || image.height != 480 ||
+                             image.pixels.size() != std::size_t(640) * std::size_t(480))
+                             ++state->invalid;
+                         else if (!saverImageHasContent(image))
+                             ++state->empty;
+                         ++state->frames;
+                     }, Qt::QueuedConnection);
+    thread.start();
+    worker->submit(model, config, 640, 480, utc, true);
+    const bool produced = waitFor([&] { return state->frames >= 6; }, 15000);
+    CHECK(produced);
+    CHECK(state->frames >= 6);
+    CHECK(state->invalid == 0);
+    CHECK(state->empty == 0);
+    CHECK(state->intervals.size() == state->animating.size());
+    CHECK(!state->intervals.empty());
+    for (std::size_t i = 0; i < state->intervals.size(); ++i) {
+        CHECK(state->animating[i]);
+        CHECK(state->intervals[i] == 33333);
+    }
+    std::vector<qint64> gaps;
+    for (std::size_t i = 1; i < state->times.size(); ++i)
+        gaps.push_back(state->times[i] - state->times[i - 1]);
+    std::sort(gaps.begin(), gaps.end());
+    const qint64 medianGap = gaps.empty() ? 0 : gaps[gaps.size() / 2];
+    CHECK(medianGap >= 5);
+    CHECK(medianGap <= 1000);
+
+    state->alive.store(false, std::memory_order_release);
+    worker->cancel();
+    thread.quit();
+    CHECK(thread.wait(5000));
+    delete worker;
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    return true;
+}
+
+bool testSaverWidgetPresentationMotionAndPacing() {
+    constexpr int W = 100, H = 50;
+    SaverImage frame;
+    frame.width = W;
+    frame.height = H;
+    frame.brightness = 100;
+    frame.pixels.resize(std::size_t(W) * std::size_t(H));
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            frame.pixels[std::size_t(y) * W + x] =
+                x < W / 2 ? 0x00d02020u : 0x802040e0u;
+        }
+    }
+    const std::vector<std::uint32_t> inputBefore = frame.pixels;
+
+    MotionLayer::Track track{};
+    track.kind = MotionLayer::Pulse;
+    track.path = {{10.f, 25.f}, {90.f, 25.f}};
+    track.pivot = {0.f, 0.f};
+    track.travel = {0.f, 0.f};
+    track.color = 0xffffffffu;
+    track.stroke = 6.f;
+    track.periodMs = 1000;
+    track.delayMs = 0;
+    track.steps = 0;
+    frame.motion.live = true;
+    frame.motion.candidates = 1;
+    frame.motion.tracks.push_back(track);
+
+    SaverWidget widget;
+    widget.resize(200, 100);
+    widget.setPresentationTimestamp(0);
+    CHECK(widget.hasFixedPresentationTimestamp());
+    CHECK(widget.presentationTimestamp() == 0);
+    CHECK(widget.sourceImage().isNull());
+    CHECK(widget.frameCount() == 0 && widget.paintCount() == 0 &&
+          widget.motionPaintCount() == 0);
+
+    CHECK(widget.presentFrame(frame));
+    CHECK(widget.hasFrame());
+    CHECK(widget.frameWidth() == W && widget.frameHeight() == H);
+    CHECK(widget.frameCount() == 1);
+    CHECK(widget.lastFrameAtMs() > 0);
+    const QImage& source = widget.sourceImage();
+    CHECK(source.format() == QImage::Format_RGB32);
+    CHECK(source.size() == QSize(W, H));
+    CHECK(source.pixelColor(10, 10) == QColor(0xd0, 0x20, 0x20));
+    CHECK(source.pixelColor(90, 10) == QColor(0x20, 0x40, 0xe0));
+    CHECK(widget.hasMotion() && widget.motionTrackCount() == 1);
+    CHECK(widget.brightness() == 100);
+    CHECK(widget.motion().saved.empty() && widget.motion().regions.empty());
+
+    // The widget owns an opaque RGB32 copy independent of input storage.
+    frame.pixels[0] = 0xff00ff00u;
+    CHECK(sameImageBytes(source, widget.sourceImage()));
+    CHECK(widget.sourceImage().pixelColor(10, 10) == QColor(0xd0, 0x20, 0x20));
+    frame.pixels = inputBefore;
+
+    widget.show();
+    CHECK(waitFor([&] { return widget.isVisible(); }, 2000));
+    widget.setPresentationTimestamp(0);
+    widget.repaint();
+    pumpFor(80);
+    CHECK(widget.paintCount() > 0);
+    CHECK(widget.motionPaintCount() > 0);
+    CHECK(widget.motion().saved.empty() && widget.motion().regions.empty());
+
+    const QImage sourceBeforePaint = widget.sourceImage().copy();
+    const uchar* sourceBits = widget.sourceImage().constBits();
+    const QImage plainScaled = scaledBaseline(widget.sourceImage(), widget.size());
+    const quint64 paintsBefore = widget.paintCount();
+    const quint64 motionBefore = widget.motionPaintCount();
+    widget.setPresentationTimestamp(0);
+    QImage presented(widget.size(), QImage::Format_RGB32);
+    presented.fill(Qt::black);
+    widget.render(&presented);
+    CHECK(widget.paintCount() == paintsBefore + 1);
+    CHECK(widget.motionPaintCount() == motionBefore + 1);
+    CHECK(widget.lastMotionClock() == 0);
+    CHECK(sameImageBytes(sourceBeforePaint, widget.sourceImage()));
+    CHECK(widget.sourceImage().constBits() == sourceBits);
+    CHECK(differingPixels(plainScaled, presented) > 20);
+    CHECK(presented.pixelColor(10, 10).red() > 190);
+    CHECK(presented.pixelColor(190, 10).blue() > 190);
+    CHECK(widget.motion().saved.empty() && widget.motion().regions.empty());
+    CHECK(frame.pixels == inputBefore);
+
+    // Resizing rescales presentation without changing source storage or bytes.
+    const quint64 paintBeforeResize = widget.paintCount();
+    const quint64 motionPaintBeforeResize = widget.motionPaintCount();
+    widget.resize(300, 150);
+    pumpFor(40);
+    CHECK(widget.sourceImage().size() == QSize(W, H));
+    CHECK(sameImageBytes(sourceBeforePaint, widget.sourceImage()));
+    CHECK(widget.sourceImage().constBits() == sourceBits);
+    widget.setPresentationTimestamp(250);
+    QImage resized(widget.size(), QImage::Format_RGB32);
+    resized.fill(Qt::black);
+    widget.render(&resized);
+    CHECK(widget.paintCount() >= paintBeforeResize + 1);
+    CHECK(widget.motionPaintCount() >= motionPaintBeforeResize + 1);
+    CHECK(widget.lastMotionClock() == 250);
+    CHECK(sameImageBytes(sourceBeforePaint, widget.sourceImage()));
+    CHECK(widget.sourceImage().constBits() == sourceBits);
+    CHECK(differingPixels(scaledBaseline(widget.sourceImage(), widget.size()), resized) > 20);
+    CHECK(resized.pixelColor(15, 15).red() > 190);
+    CHECK(resized.pixelColor(285, 15).blue() > 190);
+    CHECK(widget.motion().saved.empty() && widget.motion().regions.empty());
+    CHECK(frame.pixels == inputBefore);
+
+    // Invalid frames are rejected while preserving previous storage and motion.
+    const quint64 framesBeforeInvalid = widget.frameCount();
+    SaverImage empty;
+    CHECK(!widget.presentFrame(empty));
+    SaverImage zeroWidth;
+    zeroWidth.width = 0;
+    zeroWidth.height = 10;
+    zeroWidth.pixels.resize(10);
+    CHECK(!widget.presentFrame(zeroWidth));
+    SaverImage shortPixels;
+    shortPixels.width = 10;
+    shortPixels.height = 10;
+    shortPixels.pixels.resize(99);
+    CHECK(!widget.presentFrame(shortPixels));
+    CHECK(widget.frameCount() == framesBeforeInvalid);
+    CHECK(sameImageBytes(sourceBeforePaint, widget.sourceImage()));
+    CHECK(widget.sourceImage().constBits() == sourceBits);
+    CHECK(widget.hasMotion() && widget.motionTrackCount() == 1);
+
+    // A motionless frame paints without motion and does not touch restore state.
+    SaverImage still = frame;
+    still.motion.tracks.clear();
+    still.motion.live = false;
+    still.brightness = 80;
+    CHECK(widget.presentFrame(still));
+    CHECK(widget.frameCount() == framesBeforeInvalid + 1);
+    CHECK(!widget.hasMotion() && widget.motionTrackCount() == 0);
+    CHECK(widget.brightness() == 80);
+    const quint64 stillMotionBefore = widget.motionPaintCount();
+    QImage stillOut(widget.size(), QImage::Format_RGB32);
+    stillOut.fill(Qt::black);
+    widget.render(&stillOut);
+    CHECK(widget.motionPaintCount() == stillMotionBefore);
+    CHECK(differingPixels(scaledBaseline(widget.sourceImage(), widget.size()), stillOut) == 0);
+    CHECK(sameImageBytes(widget.sourceImage(), widget.sourceImage()));
+
+    // clearFrame drops image/motion/brightness and stops visible work.
+    widget.clearFrame();
+    CHECK(!widget.hasFrame());
+    CHECK(widget.frameWidth() == 0 && widget.frameHeight() == 0);
+    CHECK(widget.sourceImage().isNull());
+    CHECK(!widget.hasMotion() && widget.motionTrackCount() == 0);
+    CHECK(widget.motion().tracks.empty());
+    CHECK(widget.brightness() == 100);
+    CHECK(widget.motion().saved.empty() && widget.motion().regions.empty());
+    pumpFor(120);
+    const quint64 clearedPaint = widget.paintCount();
+    const quint64 clearedMotion = widget.motionPaintCount();
+    pumpFor(300);
+    CHECK(widget.paintCount() == clearedPaint);
+    CHECK(widget.motionPaintCount() == clearedMotion);
+    CHECK(!widget.hasFrame());
+
+    // Autonomous pacing: motion repaints while shown, stops on hide and clear.
+    SaverWidget pacing;
+    pacing.resize(200, 100);
+    pacing.setPresentationTimestamp(0);
+    CHECK(pacing.presentFrame(frame));
+    const QImage pacingSource = pacing.sourceImage().copy();
+    pumpFor(160);
+    CHECK(pacing.paintCount() == 0);
+    pacing.show();
+    CHECK(waitFor([&] { return pacing.isVisible(); }, 2000));
+    const quint64 paintStart = pacing.paintCount();
+    const quint64 motionStart = pacing.motionPaintCount();
+    CHECK(waitFor([&] {
+        return pacing.paintCount() >= paintStart + 3 &&
+               pacing.motionPaintCount() >= motionStart + 3;
+    }, 2000));
+    CHECK(sameImageBytes(pacingSource, pacing.sourceImage()));
+    CHECK(pacing.motion().saved.empty() && pacing.motion().regions.empty());
+    CHECK(frame.pixels == inputBefore);
+
+    pacing.hide();
+    pumpFor(120);
+    const quint64 hiddenPaint = pacing.paintCount();
+    const quint64 hiddenMotion = pacing.motionPaintCount();
+    pumpFor(300);
+    CHECK(pacing.paintCount() == hiddenPaint);
+    CHECK(pacing.motionPaintCount() == hiddenMotion);
+
+    pacing.show();
+    const quint64 reshownPaint = pacing.paintCount();
+    const quint64 reshownMotion = pacing.motionPaintCount();
+    CHECK(waitFor([&] {
+        return pacing.paintCount() >= reshownPaint + 2 &&
+               pacing.motionPaintCount() >= reshownMotion + 2;
+    }, 2000));
+    CHECK(sameImageBytes(pacingSource, pacing.sourceImage()));
+
+    // A motionless frame stops pacing after its presenting repaint.
+    SaverImage pacingStill = frame;
+    pacingStill.motion.tracks.clear();
+    pacingStill.motion.live = false;
+    CHECK(pacing.presentFrame(pacingStill));
+    pumpFor(120);
+    const quint64 stillPaint = pacing.paintCount();
+    const quint64 stillMotion = pacing.motionPaintCount();
+    pumpFor(300);
+    CHECK(pacing.paintCount() == stillPaint);
+    CHECK(pacing.motionPaintCount() == stillMotion);
+
+    // Motion reappearing restarts pacing, and clearFrame stops it again.
+    CHECK(pacing.presentFrame(frame));
+    const quint64 restartedPaint = pacing.paintCount();
+    const quint64 restartedMotion = pacing.motionPaintCount();
+    CHECK(waitFor([&] {
+        return pacing.paintCount() >= restartedPaint + 3 &&
+               pacing.motionPaintCount() >= restartedMotion + 3;
+    }, 2000));
+    CHECK(sameImageBytes(pacingSource, pacing.sourceImage()));
+    CHECK(pacing.motion().saved.empty() && pacing.motion().regions.empty());
+    CHECK(frame.pixels == inputBefore);
+
+    pacing.clearFrame();
+    CHECK(!pacing.hasFrame() && !pacing.hasMotion());
+    CHECK(pacing.sourceImage().isNull());
+    CHECK(pacing.brightness() == 100);
+    pumpFor(120);
+    const quint64 pacedClearedPaint = pacing.paintCount();
+    const quint64 pacedClearedMotion = pacing.motionPaintCount();
+    pumpFor(300);
+    CHECK(pacing.paintCount() == pacedClearedPaint);
+    CHECK(pacing.motionPaintCount() == pacedClearedMotion);
+    CHECK(!pacing.hasFrame());
+    pacing.hide();
+    return true;
+}
+
+bool testSaverShellIntegrationAndRegressions() {
+    const auto root = tempRoot("saver-shell");
+    const auto profile = root / "saver-profile.json";
+    Config seed;
+    seed.windowed = false;
+    seed.corner = 0;
+    seed.margin = 12;
+    seed.scale = 100;
+    seed.columns = 1;
+    seed.rows = 1;
+    seed.setAllReadings(false);
+    seed.setReading(Cpu, true);
+    seed.setReading(Clock, true);
+    CHECK(saveConfig(profile.wstring(), seed));
+
+    ShellController controller;
+    CHECK(controller.initialize(QString::fromStdWString(profile.wstring()), true));
+    controller.start(false, false, false, false, false);
+    CHECK(controller.saverWindow() != nullptr);
+    CHECK(controller.saverWidget() != nullptr);
+    CHECK(!controller.saverOpen());
+    CHECK(controller.overlayVisible());
+
+    // Wait for the local CPU sample so the held focus stays on real data.
+    for (int i = 0; i < 80 && controller.model().sample[Cpu].digits.empty(); ++i) {
+        if (i > 0) pumpFor(50);
+        controller.updateModel(false, false);
+    }
+    CHECK(!controller.model().sample[Cpu].digits.empty());
+    controller.model().layout.held = true;
+    controller.model().layout.focus = Cpu;
+    controller.model().layout.preview = Count;
+    controller.updateModel(false, false);
+    CHECK(controller.model().layout.held);
+    CHECK(controller.model().layout.focus == Cpu);
+    const Layout before = controller.model().layout;
+
+    QAction* saverAction = nullptr;
+    if (controller.trayMenu()) {
+        for (QAction* action : controller.trayMenu()->actions()) {
+            if (action->text() == QStringLiteral("Screensaver")) {
+                saverAction = action;
+                break;
+            }
+        }
+    }
+    CHECK(saverAction != nullptr);
+    CHECK(!controller.saverWindow()->isVisible());
+    CHECK(!controller.saverWidget()->hasFrame());
+
+    // Tray action opens a modeless window and delivers a visible rendered frame.
+    saverAction->trigger();
+    CHECK(controller.saverOpen());
+    SaverWindow* window = controller.saverWindow();
+    SaverWidget* widget = controller.saverWidget();
+    CHECK(window != nullptr && widget != nullptr);
+    CHECK(window->isWindow());
+    CHECK(!window->isModal());
+    CHECK(window->windowModality() == Qt::NonModal);
+    CHECK(window->isVisible());
+    CHECK(widget->isVisible());
+    CHECK(!widget->hasFrame()); // no stale frame from earlier cycles
+    CHECK(window->size() == QSize(960, 540));
+    CHECK(widget->size() == window->size());
+    CHECK(!controller.overlayVisible());
+    CHECK(controller.overlay() && !controller.overlay()->isVisible());
+    CHECK(controller.model().layout.held == before.held);
+    CHECK(controller.model().layout.focus == before.focus);
+    const Grid initialGrid = SaverFrame::gridFor(widget->width(), widget->height());
+    CHECK(controller.model().layout.grid.cell == initialGrid.cell);
+    CHECK(controller.model().layout.grid.columns == initialGrid.columns);
+    CHECK(controller.model().layout.grid.rows == initialGrid.rows);
+    CHECK(threadObjectCount(controller) == 1);
+
+    CHECK(waitFor([&] { return widget->hasFrame(); }, 10000));
+    CHECK(widget->frameWidth() == widget->width());
+    CHECK(widget->frameHeight() == widget->height());
+    CHECK(widget->sourceImage().format() == QImage::Format_RGB32);
+    CHECK(imageOpaqueAndVaried(widget->sourceImage()));
+    CHECK(waitFor([&] { return widget->paintCount() > 0; }, 3000));
+    const QImage grabbed = widget->grab().toImage();
+    CHECK(imageHasContent(grabbed));
+
+    window->close();
+    CHECK(!controller.saverOpen());
+    CHECK(!window->isVisible());
+    CHECK(!widget->hasFrame() && !widget->hasMotion());
+    CHECK(threadObjectCount(controller) == 0);
+    CHECK(!controller.hidden());
+    CHECK(controller.overlayVisible());
+    CHECK(sameLayout(controller.model().layout, before));
+    const quint64 framesAtClose = widget->frameCount();
+    pumpFor(120);
+    CHECK(widget->frameCount() == framesAtClose);
+    CHECK(!widget->hasFrame());
+
+    // HUD hidden before opening remains hidden after closing.
+    controller.hideHud();
+    CHECK(controller.hidden());
+    CHECK(!controller.overlayVisible());
+    const Layout hiddenLayout = controller.model().layout;
+    controller.openScreensaverPlaceholder();
+    CHECK(controller.saverOpen());
+    CHECK(window->isVisible());
+    CHECK(!controller.overlayVisible());
+    CHECK(waitFor([&] { return widget->hasFrame(); }, 10000));
+    window->close();
+    CHECK(!controller.saverOpen());
+    CHECK(!window->isVisible());
+    CHECK(!widget->hasFrame());
+    CHECK(controller.hidden());
+    CHECK(!controller.overlayVisible());
+    CHECK(sameLayout(controller.model().layout, hiddenLayout));
+    CHECK(threadObjectCount(controller) == 0);
+    controller.showHud();
+    CHECK(!controller.hidden());
+    CHECK(controller.overlayVisible());
+
+    // Visible map pauses during the saver with no autonomous repaints and
+    // resumes with fresh state after close.
+    controller.openMap();
+    CHECK(controller.mapOpen());
+    CHECK(controller.mapWindow() != nullptr);
+    CHECK(controller.mapWindow()->isVisible());
+    CHECK(!controller.overlayVisible());
+    MapCanvas* canvas = controller.mapWindow()->mapCanvas();
+    CHECK(canvas != nullptr);
+    CHECK(waitFor([&] { return canvas->hasFrame(); }, 10000));
+    QTimer* mapTimer = canvas->findChild<QTimer*>();
+    CHECK(mapTimer != nullptr);
+    CHECK(!canvas->isPaused());
+    CHECK(mapTimer->isActive());
+    canvas->view().tracking = true;
+    CHECK(canvas->view().animating());
+    const qint64 pausedFrameKey = canvas->frameImage().cacheKey();
+    const QSize pausedFrameSize = canvas->frameImage().size();
+    const Layout mapLayout = controller.model().layout;
+
+    controller.openScreensaverPlaceholder();
+    CHECK(controller.saverOpen());
+    CHECK(controller.mapOpen());
+    CHECK(controller.mapWindow()->isVisible());
+    CHECK(canvas->isPaused());
+    CHECK(!mapTimer->isActive());
+    CHECK(canvas->view().animating());
+    CHECK(!controller.overlayVisible());
+    CHECK(waitFor([&] { return widget->hasFrame(); }, 10000));
+    pumpFor(300);
+    CHECK(canvas->isPaused());
+    CHECK(!mapTimer->isActive());
+    CHECK(canvas->frameImage().cacheKey() == pausedFrameKey);
+    CHECK(canvas->frameImage().size() == pausedFrameSize);
+
+    // Resize and snapshot work is deferred while paused.
+    controller.mapWindow()->resize(720, 520);
+    pumpFor(150);
+    CHECK(canvas->isPaused());
+    CHECK(!mapTimer->isActive());
+    CHECK(canvas->frameImage().size() == pausedFrameSize);
+    CHECK(canvas->frameImage().cacheKey() == pausedFrameKey);
+
+    window->close();
+    CHECK(!controller.saverOpen());
+    CHECK(!canvas->isPaused());
+    CHECK(controller.mapOpen());
+    CHECK(controller.mapWindow()->isVisible());
+    CHECK(!controller.overlayVisible());
+    CHECK(threadObjectCount(controller) == 0);
+    CHECK(sameLayout(controller.model().layout, mapLayout));
+    CHECK(waitFor([&] {
+        return canvas->hasFrame() && canvas->frameImage().size() == canvas->size() &&
+               mapTimer->isActive();
+    }, 5000));
+    CHECK(canvas->frameImage().cacheKey() != pausedFrameKey);
+    controller.closeMap();
+    CHECK(!controller.mapOpen());
+    CHECK(controller.overlayVisible());
+
+    // closeMap() while the saver is open remains closed after closeSaver().
+    controller.openMap();
+    CHECK(controller.mapOpen());
+    controller.openScreensaverPlaceholder();
+    CHECK(controller.saverOpen());
+    CHECK(waitFor([&] { return widget->hasFrame(); }, 10000));
+    controller.closeMap();
+    CHECK(!controller.mapOpen());
+    CHECK(!controller.mapWindow()->isVisible());
+    window->close();
+    CHECK(!controller.saverOpen());
+    CHECK(!controller.mapOpen());
+    CHECK(!controller.mapWindow()->isVisible());
+    CHECK(!controller.hidden());
+    CHECK(controller.overlayVisible());
+    // closeMap() restores the normal HUD; it must not leave the map-derived
+    // layout/config active after the saver closes.
+    CHECK(sameLayout(controller.model().layout, before));
+
+    // showHud() during the saver after a pre-saver hidden HUD keeps the HUD
+    // visible and the map closed after closeSaver().
+    controller.openMap();
+    CHECK(controller.mapOpen());
+    controller.hideHud();
+    CHECK(controller.hidden());
+    controller.openScreensaverPlaceholder();
+    CHECK(controller.saverOpen());
+    controller.showHud();
+    CHECK(!controller.mapOpen());
+    CHECK(!controller.mapWindow()->isVisible());
+    window->close();
+    CHECK(!controller.saverOpen());
+    CHECK(!controller.hidden());
+    CHECK(!controller.mapOpen());
+    CHECK(!controller.mapWindow()->isVisible());
+    CHECK(controller.overlayVisible());
+    CHECK(sameLayout(controller.model().layout, before));
+
+    // hideHud() during the saver remains hidden after closeSaver().
+    const Layout hideHudLayout = controller.model().layout;
+    controller.openScreensaverPlaceholder();
+    CHECK(controller.saverOpen());
+    controller.hideHud();
+    CHECK(!controller.overlayVisible());
+    window->close();
+    CHECK(!controller.saverOpen());
+    CHECK(controller.hidden());
+    CHECK(!controller.overlayVisible());
+    CHECK(!controller.mapOpen());
+    CHECK(sameLayout(controller.model().layout, hideHudLayout));
+    controller.showHud();
+    CHECK(!controller.hidden());
+    CHECK(controller.overlayVisible());
+
+    // Repeated cycles reuse the window, join every worker thread, clear stale
+    // frames, and restore exact layout/HUD state.
+    const Layout baseline = controller.model().layout;
+    const int topLevelsBefore = QApplication::topLevelWidgets().size();
+    for (int cycle = 0; cycle < 4; ++cycle) {
+        controller.openScreensaverPlaceholder();
+        CHECK(controller.saverOpen());
+        CHECK(window->isVisible() && widget->isVisible());
+        CHECK(threadObjectCount(controller) == 1);
+        CHECK(!widget->hasFrame());
+        CHECK(waitFor([&] { return widget->hasFrame(); }, 10000));
+        CHECK(widget->frameWidth() == widget->width());
+        CHECK(widget->frameHeight() == widget->height());
+        window->close();
+        CHECK(!controller.saverOpen());
+        CHECK(!window->isVisible());
+        CHECK(!widget->hasFrame() && !widget->hasMotion());
+        CHECK(threadObjectCount(controller) == 0);
+        CHECK(sameLayout(controller.model().layout, baseline));
+        CHECK(controller.overlayVisible());
+        pumpFor(30);
+    }
+    CHECK(QApplication::topLevelWidgets().size() == topLevelsBefore);
+
+    // Immediate close/reopen leaves no stale frame or duplicate worker.
+    controller.openScreensaverPlaceholder();
+    CHECK(waitFor([&] { return widget->hasFrame(); }, 10000));
+    controller.closeSaver();
+    controller.openScreensaverPlaceholder();
+    CHECK(controller.saverOpen());
+    CHECK(!widget->hasFrame());
+    CHECK(threadObjectCount(controller) == 1);
+    CHECK(waitFor([&] { return widget->hasFrame(); }, 10000));
+    controller.closeSaver();
+    CHECK(!controller.saverOpen());
+    CHECK(!widget->hasFrame() && !widget->hasMotion());
+    CHECK(threadObjectCount(controller) == 0);
+    CHECK(sameLayout(controller.model().layout, baseline));
+    CHECK(controller.overlayVisible());
+
+    // Shutdown while open joins the worker, clears the frame, and restores
+    // the layout; a second shutdown remains safe.
+    controller.openScreensaverPlaceholder();
+    CHECK(controller.saverOpen());
+    CHECK(window->isVisible());
+    CHECK(waitFor([&] { return widget->hasFrame(); }, 10000));
+    controller.shutdown();
+    CHECK(!controller.saverOpen());
+    CHECK(!window->isVisible());
+    CHECK(!widget->hasFrame() && !widget->hasMotion());
+    CHECK(threadObjectCount(controller) == 0);
+    CHECK(sameLayout(controller.model().layout, baseline));
+    controller.shutdown();
+    pumpFor(50);
+    CHECK(QApplication::topLevelWidgets().size() == topLevelsBefore);
+
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    return true;
+}
+
+bool testSaverCloseRestoresPlacementAndNormalState() {
+    const auto root = tempRoot("saver-close-state");
+    const auto profile = root / "saver-close-state.json";
+    Config seed;
+    seed.windowed = false;
+    seed.corner = 0;
+    seed.margin = 17;
+    seed.scale = 100;
+    seed.columns = 1;
+    seed.rows = 1;
+    seed.setAllReadings(false);
+    seed.setReading(Cpu, true);
+    seed.setReading(Clock, true);
+    CHECK(saveConfig(profile.wstring(), seed));
+
+    ShellController controller;
+    CHECK(controller.initialize(QString::fromStdWString(profile.wstring()), true));
+    controller.start(false, false, false, false, false);
+    for (int i = 0; i < 80 && controller.model().sample[Cpu].digits.empty(); ++i) {
+        if (i > 0) pumpFor(50);
+        controller.updateModel(false, false);
+    }
+    CHECK(!controller.model().sample[Cpu].digits.empty());
+
+    // Keep the normal layout otherwise stable while making its derived state
+    // distinguishable from the saver's expanded-grid state.
+    controller.model().layout.held = true;
+    controller.model().layout.focus = Cpu;
+    controller.updateModel(false, false);
+    CHECK(controller.model().showTime);
+    const Rect work = screenWork();
+    CHECK(work.right > work.left && work.bottom > work.top);
+    CHECK(controller.overlay()->x() == work.left + seed.margin);
+    CHECK(controller.overlay()->y() == work.top + seed.margin);
+
+    // Expire every deadline before taking the saver snapshot. closeSaver()
+    // must settle these before the normal model resumes.
+    controller.model().layout.moveAt = 1;
+    controller.model().layout.focusAt = 1;
+    controller.model().layout.graphAt = 1;
+    controller.model().layout.meterAt = 1;
+    controller.model().layout.stripAt = 1;
+    controller.model().layout.stackAt = 1;
+    controller.model().layout.sideAt = 1;
+
+    controller.openScreensaverPlaceholder();
+    CHECK(controller.saverOpen());
+    CHECK(waitFor([&] { return controller.saverWidget()->hasFrame(); }, 10000));
+    CHECK(!controller.model().showTime);
+
+    // Placement requests made while the saver owns the screen must be replayed
+    // when the normal HUD returns.
+    controller.setCorner(3);
+    CHECK(controller.config().corner == 3);
+    controller.closeSaver();
+    CHECK(!controller.saverOpen());
+    CHECK(!controller.hidden());
+    CHECK(controller.overlayVisible());
+
+    const int width = controller.overlay()->width();
+    const int height = controller.overlay()->height();
+    const Rect dest = anchor(work, width, height, controller.config().corner,
+                             controller.config().margin);
+    CHECK(width > 0 && height > 0);
+    CHECK(controller.overlay()->x() == dest.left);
+    CHECK(controller.overlay()->y() == dest.top);
+    CHECK(controller.overlay()->x() + width == work.right - seed.margin);
+    CHECK(controller.overlay()->y() + height == work.bottom - seed.margin);
+
+    // A normal 1x1 clock enables the time strip, while the saver's expanded
+    // grid does not. The close path must restore the normal derived state
+    // before painting, not on the next one-second tick.
+    CHECK(controller.model().showTime);
+    const Tick now = defaultNowMs();
+    CHECK(controller.model().layout.moveAt > now);
+    CHECK(controller.model().layout.focusAt > now);
+    CHECK(controller.model().layout.graphAt > now);
+    CHECK(controller.model().layout.meterAt > now);
+    CHECK(controller.model().layout.stripAt > now);
+    CHECK(controller.model().layout.stackAt > now);
+    CHECK(controller.model().layout.sideAt > now);
+    CHECK(controller.model().layout.quietUntil == 0);
+
+    controller.shutdown();
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -725,6 +1880,16 @@ int main() {
         {"qt_paths_and_xdg_locations", testQtPathsAndXdgLocations},
         {"qt_http_client_transport", testQtHttpClientTransport},
         {"shell_weather_fetch_and_cache", testShellWeatherFetchAndCache},
+        {"saver_snapshot_isolation", testSaverSnapshotIsolation},
+        {"saver_worker_render_handoff_reopen", testSaverWorkerRenderHandoffAndReopen},
+        {"saver_worker_cancellation_join", testSaverWorkerCancellationAndJoin},
+        {"saver_worker_fullmap_pacing", testSaverWorkerFullMapPacing},
+        {"saver_widget_presentation_motion_pacing",
+         testSaverWidgetPresentationMotionAndPacing},
+        {"saver_shell_integration_regressions",
+         testSaverShellIntegrationAndRegressions},
+        {"saver_close_restores_placement_and_normal_state",
+         testSaverCloseRestoresPlacementAndNormalState},
     };
     int passed = 0;
     for (const auto& item : cases) {
