@@ -13,6 +13,7 @@
 #include "qt/qt_paths.hpp"
 #include "platform/platform.hpp"
 #include "instruments.hpp"
+#include "map-search.hpp"
 #include "json_util.hpp"
 
 #include <QAction>
@@ -3919,6 +3920,50 @@ bool testSettingsDialogSaverPageAndShellIntegration() {
     return true;
 }
 
+bool testMapSearchPortableCore() {
+    Config c;
+    c.place = Place{L"Tokyo", 35.6895, 139.6917};
+    c.setAllReadings(false);
+    CHECK(search::fold(L"S\u00e3o-Paulo") == search::fold(L"sao paulo"));
+    CHECK(search::cityQuery(L"  Mariposa CA ") == L"Mariposa, CA");
+    CHECK(search::cityQuery(L"Paris, TX") == L"Paris, TX");
+    CHECK(search::cityQuery(L"95338") == L"95338");
+    CHECK(search::cityQuery(L"UAL123").empty());
+    CHECK(search::cityQuery(L"33.5, -117.2").empty());
+    CHECK(search::lookup(L"Princess", c).type == Count);
+    CHECK(search::catalog(L"Princess", c).empty());
+
+    c.setReading(Marine, true);
+    auto shipQuery = search::lookup(L"Princess", c);
+    CHECK(shipQuery.type == Marine && !shipQuery.path.empty());
+    CHECK(shipQuery.path.find(L"mmsi=") != wstring::npos);
+    auto liners = search::catalog(L"Princess", c);
+    CHECK(!liners.empty() && liners.front().kind == search::Catalog);
+
+    search::Atlas atlas;
+    search::addPlaces(atlas, c.place);
+    CHECK(!atlas.empty());
+    auto places = search::localPlaces(atlas, c.place, L"tokyo");
+    CHECK(!places.empty() && places.front().kind == search::City && places.front().miles < 1);
+    auto vessels = search::localPlaces(atlas, c.place, L"KLAX");
+    bool hasAirport = false;
+    for (const auto& r : vessels) hasAirport |= r.kind == search::Airport;
+    CHECK(hasAirport);
+
+    c.setAllReadings(false);
+    c.setReading(Aircraft, true);
+    CHECK(search::lookup(L"UAL 123", c).path == L"/v2/callsign/UAL123");
+    CHECK(search::lookup(L"N31114", c).path == L"/v2/reg/N31114");
+    const auto utc = utcSeconds();
+    const std::string flight =
+        R"({"ac":[{"flight":"UAL123","hex":"abc123","lat":33.5,"lon":-118.1,"seen_pos":1,"r":"N1234","alt_baro":12300}]})";
+    auto reply = search::decode(Aircraft, flight, c, utc);
+    CHECK(reply.results.size() == 1 && reply.results[0].key.type == Aircraft);
+    CHECK(std::abs(reply.results[0].place.lat - 33.5) < 0.001);
+    CHECK(std::abs(reply.results[0].place.lon + 118.1) < 0.001);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -3963,6 +4008,7 @@ int main() {
          testSaverShellIntegrationAndRegressions},
         {"saver_close_restores_placement_and_normal_state",
          testSaverCloseRestoresPlacementAndNormalState},
+        {"map_search_portable_core", testMapSearchPortableCore},
     };
     int passed = 0;
     for (const auto& item : cases) {

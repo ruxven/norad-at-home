@@ -302,6 +302,7 @@ if(NORAD_BUILD_QT)
       src/render.cpp
       src/map.cpp
       src/full-map.cpp
+      src/map-search.cpp
       src/screensaver.cpp
     )
     target_compile_definitions(norad_qt_render PUBLIC NORAD_QT_RENDER)

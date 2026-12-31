@@ -1,6 +1,14 @@
 #include "map-search.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <utility>
+
 namespace hud::search {
+// Legacy Windows supplies these two helpers directly. Neutral/Qt builds get
+// the portable definitions from data_common.cpp and map_neutral.cpp.
+#if defined(_WIN32) && !defined(NORAD_NEUTRAL_HTTP)
 wstring fold(const wstring& value){
     // Callsigns often vary in spacing or punctuation. Decompose accents
     // before comparing so "Sao Paulo" also matches "SÃO PAULO".
@@ -19,6 +27,7 @@ wstring fold(const wstring& value){
     }),s.end());
     return s;
 }
+#endif
 namespace {
 constexpr size_t maxHits=60;
 int score(const wstring& key,const wstring& q){
@@ -260,6 +269,7 @@ Results catalog(const wstring& query,const Config& config){
     std::sort(out.begin(),out.end(),before);
     return out;
 }
+#if defined(_WIN32) && !defined(NORAD_NEUTRAL_HTTP)
 wstring cityQuery(const wstring& text){
     // A map query may also contain a callsign, URL or coordinates.
     // Only send place-like text or a short postal code to the geocoder.
@@ -290,6 +300,7 @@ wstring cityQuery(const wstring& text){
     }
     return q;
 }
+#endif
 
 Online lookup(const wstring& text,const Config& config){
     // Restrict online search to plausible identifiers and vessel names.
