@@ -268,6 +268,20 @@ void ShellController::ensurePlaceholderWindows() {
     if (!settingsWindow_) {
         SettingsDialog::Callbacks callbacks;
         callbacks.changed = [this] { change(); };
+        callbacks.changedDisplay = [this](bool saverOnly) { change(saverOnly); };
+        callbacks.shuffleNow = [this] {
+            if (saverOpen_) {
+                model_.shuffleOnce(config_.saverView());
+                submitSaverFrame();
+            } else if (mapOpen_) {
+                model_.shuffleOnce(mapConfig());
+                updateModel(false, false);
+            } else {
+                model_.shuffleOnce(config_.active());
+                refreshOverlay();
+            }
+        };
+        callbacks.testSaver = [this] { openScreensaverPlaceholder(); };
         callbacks.showHud = [this] { showHud(); };
         callbacks.openMap = [this] { openMap(); };
         callbacks.openAbout = [this] { openAbout(); };
@@ -720,8 +734,11 @@ void ShellController::applyChangedActiveView() {
     activeMode_ = active.mode;
 }
 
-void ShellController::change() {
+void ShellController::change(bool saverOnly) {
     requestSave();
+    // Editing an inactive screen saver only updates persistence; it must not
+    // reload the map or desktop widget.
+    if (saverOnly && !saverOpen_) return;
     updateTrayTooltip();
     if (config_.windowed != wasWindowed_) {
         wasWindowed_ = config_.windowed;

@@ -15,6 +15,8 @@ class QLineEdit;
 class QPushButton;
 class QScrollArea;
 class QShowEvent;
+class QSlider;
+class QSpinBox;
 class QTabWidget;
 class QTimer;
 class QWidget;
@@ -22,13 +24,18 @@ class QWidget;
 namespace hud::qt {
 
 // Model-bound Qt Settings dialog. M5B implements the General and Readings
-// pages over Config; Widget and Screen Saver tabs are filled in by M5C.
-// Every edit mutates Config and calls Callbacks::changed, which runs the same
-// debounced save/live-apply path as the legacy settings window.
+// pages over Config; M5C adds the Widget and Screen Saver presentation pages.
+// Every edit mutates Config and calls Callbacks::changed/changedDisplay, which
+// runs the same debounced save/live-apply path as the legacy settings window.
 class SettingsDialog : public QDialog {
 public:
     struct Callbacks {
         std::function<void()> changed;
+        // Widget/Saver edits report whether only the inactive/active screen
+        // saver display should be persisted without reloading the desktop.
+        std::function<void(bool saverOnly)> changedDisplay;
+        std::function<void()> shuffleNow;
+        std::function<void()> testSaver;
         std::function<void()> showHud;
         std::function<void()> openMap;
         std::function<void()> openAbout;
@@ -55,16 +62,28 @@ protected:
 private:
     void buildGeneralPage();
     void buildReadingsPage();
-    void buildPlaceholderPages();
+    void buildDisplayPage(bool saver);
     void bindText(QWidget* widget, const std::wstring& key);
     void bindText(QWidget* widget, const wchar_t* key) { bindText(widget, std::wstring(key)); }
     void updateTexts();
     void updateReadingTexts();
+    void updateDisplayTexts(bool saver);
     void updateStatus();
     void updateCityResults();
+    void updateDisplayPage(bool saver);
+    void updateColorIcon(bool saver);
+    void updateDimensionLabels(bool saver);
+    void populateMonitorCombo(QComboBox* combo, const std::wstring& monitor);
     void startSearch();
     void pollSearch();
     void notifyChanged();
+    void notifyDisplayChanged(bool saverOnly);
+    DisplayOptions& displayOptions(bool saver) {
+        return saver ? config_.screenSaver : static_cast<DisplayOptions&>(config_);
+    }
+    const DisplayOptions& displayOptions(bool saver) const {
+        return saver ? config_.screenSaver : static_cast<const DisplayOptions&>(config_);
+    }
 
     Config& config_;
     Callbacks callbacks_;
@@ -83,6 +102,34 @@ private:
         QPushButton* lock = nullptr;
     };
     std::vector<ReadingRow> readingRows_;
+
+    struct DisplayControls {
+        bool saver = false;
+        QCheckBox* widgetModeCheck = nullptr;
+        QPushButton* colorButton = nullptr;
+        QPushButton* resetColorButton = nullptr;
+        QSlider* brightnessSlider = nullptr;
+        QLabel* brightnessValue = nullptr;
+        QComboBox* monitorCombo = nullptr;
+        QComboBox* cornerCombo = nullptr;
+        QComboBox* scaleCombo = nullptr;
+        QComboBox* marginCombo = nullptr;
+        QSlider* columnsSlider = nullptr;
+        QSlider* rowsSlider = nullptr;
+        QLabel* columnsValue = nullptr;
+        QLabel* rowsValue = nullptr;
+        QComboBox* switchCombo = nullptr;
+        QPushButton* shuffleNowButton = nullptr;
+        QCheckBox* shuffleCheck = nullptr;
+        QCheckBox* animateCheck = nullptr;
+        QCheckBox* fullMapCheck = nullptr;
+        QSpinBox* mapHighlightsSpin = nullptr;
+        QLabel* perReadingLabel = nullptr;
+        QComboBox* skinCombo = nullptr;
+        QPushButton* testButton = nullptr;
+    };
+    DisplayControls widget_;
+    DisplayControls saver_;
 
     QTabWidget* tabs_ = nullptr;
     QPushButton* showHudButton_ = nullptr;

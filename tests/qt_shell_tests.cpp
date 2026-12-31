@@ -34,6 +34,8 @@
 #include <QLocale>
 #include <QPushButton>
 #include <QScreen>
+#include <QSlider>
+#include <QSpinBox>
 #include <QStandardPaths>
 #include <QSystemTrayIcon>
 #include <QTabWidget>
@@ -2718,6 +2720,446 @@ bool testSettingsDialogReadingsPageContract() {
     return true;
 }
 
+bool testSettingsDialogWidgetPageContract() {
+    Config cfg;
+    cfg.windowed = false;
+    cfg.skin = Skin::Default;
+    cfg.color = cfg.skinPrimary();
+    cfg.screenSaver.skin = Skin::Quasar;
+    cfg.screenSaver.color = cfg.screenSaver.skinPrimary();
+    cfg.language = Language::English;
+    const DisplayOptions saverBefore = cfg.screenSaver;
+
+    const std::vector<Screen> screens = [] {
+        Screen main;
+        main.id = L"main";
+        main.work = {0, 0, 1280, 720};
+        main.dpi = 96;
+        main.primary = true;
+        Screen wall;
+        wall.id = L"wall";
+        wall.work = {1280, 0, 3200, 1080};
+        wall.dpi = 96;
+        return std::vector<Screen>{main, wall};
+    }();
+    CHECK(skins().size() > Skin::Quasar);
+
+    int changes = 0;
+    int widgetChanges = 0;
+    int saverChanges = 0;
+    int shuffleCalls = 0;
+    SettingsDialog::Callbacks callbacks;
+    callbacks.changed = [&] { ++changes; };
+    callbacks.changedDisplay = [&](bool saverOnly) {
+        ++changes;
+        if (saverOnly) ++saverChanges;
+        else ++widgetChanges;
+    };
+    callbacks.shuffleNow = [&] { ++shuffleCalls; };
+    callbacks.screens = [&] { return screens; };
+
+    SettingsDialog dlg(cfg, callbacks);
+    dlg.show();
+    auto* tabs = dlg.findChild<QTabWidget*>(QStringLiteral("settingsTabs"));
+    CHECK(tabs && tabs->count() == 4);
+    CHECK(dlg.findChild<QWidget*>(QStringLiteral("widgetPage")) != nullptr);
+    CHECK(dlg.findChild<QWidget*>(QStringLiteral("saverPage")) != nullptr);
+    CHECK(tabs->tabText(2) == translated(cfg, L"Widget"));
+    CHECK(tabs->tabText(3) == translated(cfg, L"Screen Saver"));
+
+    auto* widgetMode = dlg.findChild<QCheckBox*>(QStringLiteral("widgetModeCheck"));
+    auto* colorButton = dlg.findChild<QPushButton*>(QStringLiteral("widgetColorButton"));
+    auto* resetColorButton = dlg.findChild<QPushButton*>(QStringLiteral("widgetResetColorButton"));
+    auto* brightness = dlg.findChild<QSlider*>(QStringLiteral("widgetBrightnessSlider"));
+    auto* brightnessValue = dlg.findChild<QLabel*>(QStringLiteral("widgetBrightnessValue"));
+    auto* monitor = dlg.findChild<QComboBox*>(QStringLiteral("widgetMonitorCombo"));
+    auto* corner = dlg.findChild<QComboBox*>(QStringLiteral("widgetCornerCombo"));
+    auto* scale = dlg.findChild<QComboBox*>(QStringLiteral("widgetScaleCombo"));
+    auto* margin = dlg.findChild<QComboBox*>(QStringLiteral("widgetMarginCombo"));
+    auto* columnsSlider = dlg.findChild<QSlider*>(QStringLiteral("widgetColumnsSlider"));
+    auto* rowsSlider = dlg.findChild<QSlider*>(QStringLiteral("widgetRowsSlider"));
+    auto* columnsValue = dlg.findChild<QLabel*>(QStringLiteral("widgetColumnsValue"));
+    auto* rowsValue = dlg.findChild<QLabel*>(QStringLiteral("widgetRowsValue"));
+    auto* switchPace = dlg.findChild<QComboBox*>(QStringLiteral("widgetSwitchCombo"));
+    auto* shuffleNow = dlg.findChild<QPushButton*>(QStringLiteral("widgetShuffleNowButton"));
+    auto* shuffle = dlg.findChild<QCheckBox*>(QStringLiteral("widgetShuffleCheck"));
+    auto* animate = dlg.findChild<QCheckBox*>(QStringLiteral("widgetAnimateCheck"));
+    auto* fullMap = dlg.findChild<QCheckBox*>(QStringLiteral("widgetFullMapCheck"));
+    auto* highlights = dlg.findChild<QSpinBox*>(QStringLiteral("widgetMapHighlightsSpin"));
+    auto* perReading = dlg.findChild<QLabel*>(QStringLiteral("widgetPerReadingLabel"));
+    auto* skin = dlg.findChild<QComboBox*>(QStringLiteral("widgetSkinCombo"));
+    CHECK(widgetMode && colorButton && resetColorButton && brightness &&
+          brightnessValue && monitor && corner && scale && margin &&
+          columnsSlider && rowsSlider && columnsValue && rowsValue &&
+          switchPace && shuffleNow && shuffle && animate && fullMap &&
+          highlights && perReading && skin);
+    CHECK(dlg.findChild<QPushButton*>(QStringLiteral("widgetTestButton")) == nullptr);
+
+    // Initial sync mirrors Config and the legacy widget layout rules.
+    CHECK(widgetMode->isChecked());
+    CHECK(!shuffle->isChecked());
+    CHECK(shuffle->text() == QStringLiteral("Automatic shuffle"));
+    CHECK(animate->isChecked());
+    CHECK(!fullMap->isChecked());
+    CHECK(brightness->minimum() == 20 && brightness->maximum() == 100);
+    CHECK(brightness->value() == 100 && brightnessValue->text() == QStringLiteral("100%"));
+    CHECK(monitor->count() == 3);
+    CHECK(monitor->itemText(0) == QStringLiteral("Primary display"));
+    CHECK(monitor->itemText(1) ==
+          toQString(format(cfg.tr(L"Display %u   ·   %ld × %ld"),
+                           1u, 1280L, 720L)));
+    CHECK(monitor->currentIndex() == 0);
+    CHECK(corner->count() == 4 && corner->currentIndex() == 0);
+    CHECK(scale->currentIndex() == 4); // 125%
+    CHECK(margin->count() == 25 && margin->currentIndex() == 4); // 20 px
+    CHECK(columnsSlider->minimum() == 1 && columnsSlider->maximum() == maxGrid);
+    CHECK(columnsSlider->value() == 1 && rowsSlider->value() == 1);
+    CHECK(highlights->minimum() == 1 && highlights->maximum() == int(mapFeedLimit));
+    CHECK(highlights->value() == int(mapHighlightLimit));
+    CHECK(perReading->text() ==
+          translated(cfg, L"Per reading") + QStringLiteral(" (1–64)"));
+    auto gridLabel = [](int requested, int actual, int pixels) {
+        if (requested == actual)
+            return toQString(format(L"%d×  ·  %d px", actual, pixels));
+        return toQString(format(L"%d× → %d× · %d px", requested, actual, pixels));
+    };
+    {
+        const Grid grid = fitGrid(screens[0], cfg);
+        CHECK(columnsValue->text() == gridLabel(cfg.columns, grid.columns, grid.width()));
+        CHECK(rowsValue->text() == gridLabel(cfg.rows, grid.rows, grid.height()));
+    }
+    CHECK(skin->itemData(0).toInt() == int(Skin::Default));
+    CHECK(skin->itemData(1).toInt() == int(Skin::Quasar));
+    CHECK(skin->currentIndex() == 0);
+
+    // Widget mode toggles the windowed-map flag (checked == widget mode).
+    widgetMode->click();
+    CHECK(cfg.windowed && !widgetMode->isChecked());
+    widgetMode->click();
+    CHECK(!cfg.windowed && widgetMode->isChecked());
+
+    // Color reset follows the selected skin primary; brightness is live.
+    cfg.color = rgb(1, 2, 3);
+    dlg.sync();
+    resetColorButton->click();
+    CHECK(cfg.color == cfg.skinPrimary());
+    brightness->setValue(63);
+    CHECK(cfg.brightness == 63 && brightnessValue->text() == QStringLiteral("63%"));
+
+    // Monitor selection resolves the configured display and updates the grid
+    // readout using fitGrid() with requested-versus-actual clamping.
+    monitor->setCurrentIndex(2);
+    CHECK(cfg.monitor == L"wall");
+    corner->setCurrentIndex(3);
+    CHECK(cfg.corner == 3);
+    scale->setCurrentIndex(3); // 110%
+    CHECK(cfg.scale == 110);
+    margin->setCurrentIndex(5);
+    CHECK(cfg.margin == 25);
+    columnsSlider->setValue(10);
+    rowsSlider->setValue(2);
+    CHECK(cfg.columns == 10 && cfg.rows == 2);
+    {
+        const Grid grid = fitGrid(screens[1], cfg);
+        CHECK(columnsValue->text() == gridLabel(cfg.columns, grid.columns, grid.width()));
+        CHECK(rowsValue->text() == gridLabel(cfg.rows, grid.rows, grid.height()));
+    }
+
+    // Pace, shuffle, animation, map and per-reading controls.
+    switchPace->setCurrentIndex(6); // 45 s
+    CHECK(cfg.switchSeconds == 45);
+    shuffleNow->click();
+    CHECK(shuffleCalls == 1 && !cfg.shuffle);
+    shuffle->click();
+    CHECK(cfg.shuffle && shuffle->isChecked());
+    animate->click();
+    CHECK(!cfg.animate && !animate->isChecked());
+    fullMap->click();
+    CHECK(cfg.fullMap && fullMap->isChecked());
+    highlights->setValue(12);
+    CHECK(cfg.mapHighlights == 12);
+    highlights->setValue(64);
+    CHECK(cfg.mapHighlights == 64);
+    highlights->setValue(1);
+    CHECK(cfg.mapHighlights == 1);
+
+    // Selecting a skin resets the custom color to that skin's primary.
+    cfg.color = rgb(9, 8, 7);
+    dlg.sync();
+    int polarIndex = -1;
+    for (int i = 0; i < skin->count(); ++i)
+        if (skin->itemData(i).toInt() == int(Skin::Polar)) polarIndex = i;
+    CHECK(polarIndex >= 0);
+    skin->setCurrentIndex(polarIndex);
+    CHECK(cfg.skin == Skin::Polar);
+    CHECK(cfg.color == cfg.skinPrimary());
+
+    // Every Widget edit stayed desktop-only and reported saverOnly == false.
+    CHECK(sameDisplayOptions(cfg.screenSaver, saverBefore));
+    CHECK(widgetChanges > 0 && saverChanges == 0 && changes > 0);
+
+    // In-place retranslation updates labels, buttons/checks and combo items.
+    cfg.language = Language::Japanese;
+    dlg.sync();
+    const Config& jp = cfg;
+    CHECK(tabs->tabText(0) == translated(jp, L"General"));
+    CHECK(tabs->tabText(2) == translated(jp, L"Widget"));
+    CHECK(tabs->tabText(3) == translated(jp, L"Screen Saver"));
+    CHECK(widgetMode->text() == translated(jp, L"Widget mode"));
+    CHECK(colorButton->text() == translated(jp, L"Choose color"));
+    CHECK(resetColorButton->text() == translated(jp, L"Reset"));
+    CHECK(shuffleNow->text() == translated(jp, L"Shuffle sections"));
+    CHECK(shuffle->text() == translated(jp, L"Automatic shuffle"));
+    CHECK(animate->text() == translated(jp, L"Fade between readings"));
+    CHECK(fullMap->text() == translated(jp, L"Full size map"));
+    CHECK(perReading->text() ==
+          translated(jp, L"Per reading") + QStringLiteral(" (1–64)"));
+    CHECK(corner->itemText(0) == translated(jp, L"Top left"));
+    CHECK(monitor->itemText(0) == translated(jp, L"Primary display"));
+    CHECK(monitor->itemText(1) ==
+          toQString(format(jp.tr(L"Display %u   ·   %ld × %ld"),
+                           1u, 1280L, 720L)));
+    CHECK(switchPace->itemText(0) ==
+          translated(jp, L"~4 s per shuffle (original)"));
+    CHECK(switchPace->itemText(4) ==
+          toQString(format(jp.tr(L"~%d s per shuffle"), 20)));
+    CHECK(skin->itemText(0) ==
+          translated(jp, skins()[Skin::Default].name.c_str()));
+
+    dlg.close();
+    return true;
+}
+
+bool testSettingsDialogSaverPageAndShellIntegration() {
+    // Standalone saver page isolation: edits touch Config::screenSaver only.
+    Config cfg;
+    cfg.windowed = false;
+    cfg.skin = Skin::Polar;
+    cfg.color = cfg.skinPrimary();
+    cfg.brightness = 80;
+    cfg.scale = 110;
+    cfg.switchSeconds = 30;
+    cfg.shuffle = false;
+    cfg.animate = true;
+    cfg.fullMap = false;
+    cfg.monitor = L"main";
+    cfg.mapHighlights = 9;
+    cfg.screenSaver.skin = Skin::Quasar;
+    cfg.screenSaver.color = cfg.screenSaver.skinPrimary();
+    cfg.screenSaver.brightness = 100;
+    cfg.screenSaver.scale = defaultSaverScale;
+    cfg.screenSaver.switchSeconds = defaultSwitchSeconds;
+    cfg.screenSaver.shuffle = false;
+    cfg.screenSaver.animate = true;
+    cfg.screenSaver.fullMap = false;
+    cfg.screenSaver.monitor.clear();
+    cfg.screenSaver.mapHighlights = int(mapHighlightLimit);
+    const DisplayOptions desktopBefore = static_cast<const DisplayOptions&>(cfg);
+    CHECK(skins().size() > Skin::Quasar);
+
+    const std::vector<Screen> screens = [] {
+        Screen main;
+        main.id = L"main";
+        main.work = {0, 0, 1280, 720};
+        main.dpi = 96;
+        main.primary = true;
+        Screen wall;
+        wall.id = L"wall";
+        wall.work = {1280, 0, 3200, 1080};
+        wall.dpi = 96;
+        return std::vector<Screen>{main, wall};
+    }();
+
+    int saverChanges = 0;
+    int widgetChanges = 0;
+    int testCalls = 0;
+    SettingsDialog::Callbacks callbacks;
+    callbacks.changedDisplay = [&](bool saverOnly) {
+        if (saverOnly) ++saverChanges;
+        else ++widgetChanges;
+    };
+    callbacks.testSaver = [&] { ++testCalls; };
+    callbacks.screens = [&] { return screens; };
+
+    SettingsDialog dlg(cfg, callbacks);
+    dlg.show();
+    auto* colorButton = dlg.findChild<QPushButton*>(QStringLiteral("saverColorButton"));
+    auto* resetColorButton = dlg.findChild<QPushButton*>(QStringLiteral("saverResetColorButton"));
+    auto* brightness = dlg.findChild<QSlider*>(QStringLiteral("saverBrightnessSlider"));
+    auto* monitor = dlg.findChild<QComboBox*>(QStringLiteral("saverMonitorCombo"));
+    auto* scale = dlg.findChild<QComboBox*>(QStringLiteral("saverScaleCombo"));
+    auto* switchPace = dlg.findChild<QComboBox*>(QStringLiteral("saverSwitchCombo"));
+    auto* shuffle = dlg.findChild<QCheckBox*>(QStringLiteral("saverShuffleCheck"));
+    auto* animate = dlg.findChild<QCheckBox*>(QStringLiteral("saverAnimateCheck"));
+    auto* fullMap = dlg.findChild<QCheckBox*>(QStringLiteral("saverFullMapCheck"));
+    auto* highlights = dlg.findChild<QSpinBox*>(QStringLiteral("saverMapHighlightsSpin"));
+    auto* perReading = dlg.findChild<QLabel*>(QStringLiteral("saverPerReadingLabel"));
+    auto* skin = dlg.findChild<QComboBox*>(QStringLiteral("saverSkinCombo"));
+    auto* testButton = dlg.findChild<QPushButton*>(QStringLiteral("saverTestButton"));
+    CHECK(colorButton && resetColorButton && brightness && monitor && scale &&
+          switchPace && shuffle && animate && fullMap && highlights &&
+          perReading && skin && testButton);
+    CHECK(shuffle->text() == QStringLiteral("Shuffle sections"));
+    CHECK(monitor->count() == 3 && monitor->currentIndex() == 0);
+    CHECK(brightness->value() == 100);
+    CHECK(scale->currentIndex() == 6); // defaultSaverScale == 150% index 6
+    CHECK(switchPace->currentIndex() == 4); // defaultSwitchSeconds == 20
+    CHECK(skin->currentIndex() == 1); // Quasar follows Default
+    CHECK(dlg.findChild<QComboBox*>(QStringLiteral("saverCornerCombo")) == nullptr);
+    CHECK(dlg.findChild<QSlider*>(QStringLiteral("saverColumnsSlider")) == nullptr);
+    CHECK(dlg.findChild<QCheckBox*>(QStringLiteral("saverModeCheck")) == nullptr);
+
+    cfg.screenSaver.color = rgb(1, 2, 3);
+    dlg.sync();
+    resetColorButton->click();
+    CHECK(cfg.screenSaver.color == cfg.screenSaver.skinPrimary());
+    brightness->setValue(55);
+    CHECK(cfg.screenSaver.brightness == 55 && cfg.brightness == 80);
+    monitor->setCurrentIndex(2);
+    CHECK(cfg.screenSaver.monitor == L"wall" && cfg.monitor == L"main");
+    scale->setCurrentIndex(2); // 100%
+    CHECK(cfg.screenSaver.scale == 100 && cfg.scale == 110);
+    switchPace->setCurrentIndex(7); // 60 s
+    CHECK(cfg.screenSaver.switchSeconds == 60 && cfg.switchSeconds == 30);
+    shuffle->click();
+    CHECK(cfg.screenSaver.shuffle && !cfg.shuffle);
+    animate->click();
+    CHECK(!cfg.screenSaver.animate && cfg.animate);
+    fullMap->click();
+    CHECK(cfg.screenSaver.fullMap && !cfg.fullMap);
+    highlights->setValue(4);
+    CHECK(cfg.screenSaver.mapHighlights == 4 && cfg.mapHighlights == 9);
+    int defaultIndex = -1;
+    for (int i = 0; i < skin->count(); ++i)
+        if (skin->itemData(i).toInt() == int(Skin::Default)) defaultIndex = i;
+    CHECK(defaultIndex >= 0);
+    skin->setCurrentIndex(defaultIndex);
+    CHECK(cfg.screenSaver.skin == Skin::Default);
+    CHECK(cfg.screenSaver.color == cfg.screenSaver.skinPrimary());
+    CHECK(sameDisplayOptions(static_cast<const DisplayOptions&>(cfg), desktopBefore));
+    CHECK(saverChanges > 0 && widgetChanges == 0);
+
+    testButton->click();
+    CHECK(testCalls == 1);
+    CHECK(sameDisplayOptions(static_cast<const DisplayOptions&>(cfg), desktopBefore));
+
+    // Saver page retranslation keeps shared check/label/button semantics.
+    cfg.language = Language::Japanese;
+    dlg.sync();
+    const Config& jp = cfg;
+    CHECK(colorButton->text() == translated(jp, L"Choose color"));
+    CHECK(resetColorButton->text() == translated(jp, L"Reset"));
+    CHECK(shuffle->text() == translated(jp, L"Shuffle sections"));
+    CHECK(animate->text() == translated(jp, L"Fade between readings"));
+    CHECK(fullMap->text() == translated(jp, L"Full size map"));
+    CHECK(perReading->text() ==
+          translated(jp, L"Per reading") + QStringLiteral(" (1–64)"));
+    CHECK(testButton->text() == translated(jp, L"Test"));
+    CHECK(monitor->itemText(0) == translated(jp, L"Primary display"));
+    CHECK(switchPace->itemText(0) ==
+          translated(jp, L"~4 s per shuffle (original)"));
+    dlg.close();
+
+    // Shell integration: saver edits persist without reloading the desktop,
+    // widget edits still live-apply placement, and Test opens the saver.
+    const auto root = tempRoot("m5c-saver-shell");
+    const auto profile = root / "profile.json";
+    Config seed;
+    seed.windowed = false;
+    seed.corner = 0;
+    seed.margin = 10;
+    seed.scale = 100;
+    seed.columns = 2;
+    seed.rows = 2;
+    seed.screenSaver.skin = Skin::Quasar;
+    seed.screenSaver.brightness = 100;
+    seed.screenSaver.scale = defaultSaverScale;
+    seed.language = Language::English;
+    seed.setAllReadings(false);
+    seed.setReading(Cpu, true);
+    seed.setReading(Clock, true);
+    CHECK(saveConfig(profile.wstring(), seed));
+
+    ShellController controller;
+    CHECK(controller.initialize(QString::fromStdWString(profile.wstring()), true));
+    controller.start(false, false, false, false, false);
+    controller.openSettings();
+    SettingsDialog* shellDlg = controller.settingsWindow();
+    CHECK(shellDlg && shellDlg->isVisible());
+    auto* saverBrightness = shellDlg->findChild<QSlider*>(QStringLiteral("saverBrightnessSlider"));
+    auto* saverFullMap = shellDlg->findChild<QCheckBox*>(QStringLiteral("saverFullMapCheck"));
+    auto* saverTest = shellDlg->findChild<QPushButton*>(QStringLiteral("saverTestButton"));
+    auto* widgetCorner = shellDlg->findChild<QComboBox*>(QStringLiteral("widgetCornerCombo"));
+    auto* widgetMargin = shellDlg->findChild<QComboBox*>(QStringLiteral("widgetMarginCombo"));
+    CHECK(saverBrightness && saverFullMap && saverTest && widgetCorner && widgetMargin);
+
+    const Config desktopBeforeShell = controller.config();
+    const Rect work = screenWork();
+    CHECK(work.right > work.left && work.bottom > work.top);
+    auto overlayAtConfiguredAnchor = [&]() -> bool {
+        const int width = controller.overlay()->width();
+        const int height = controller.overlay()->height();
+        if (width <= 0 || height <= 0) return false;
+        const Rect dest = anchor(work, width, height, controller.config().corner,
+                                 controller.config().margin);
+        return controller.overlay()->x() == dest.left &&
+               controller.overlay()->y() == dest.top;
+    };
+    CHECK(overlayAtConfiguredAnchor());
+    const QPoint overlayPos = controller.overlay()->pos();
+
+    saverBrightness->setValue(57);
+    saverFullMap->click();
+    CHECK(controller.config().screenSaver.brightness == 57);
+    CHECK(controller.config().screenSaver.fullMap);
+    CHECK(sameDisplayOptions(static_cast<const DisplayOptions&>(controller.config()),
+                             static_cast<const DisplayOptions&>(desktopBeforeShell)));
+    CHECK(controller.overlay()->pos() == overlayPos);
+    CHECK(waitFor([&] {
+        Config onDisk;
+        return loadConfig(profile.wstring(), onDisk) &&
+               onDisk.screenSaver.brightness == 57 &&
+               onDisk.screenSaver.fullMap &&
+               sameDisplayOptions(static_cast<const DisplayOptions&>(onDisk),
+                                  static_cast<const DisplayOptions&>(desktopBeforeShell));
+    }, 3000));
+
+    widgetCorner->setCurrentIndex(1);
+    widgetMargin->setCurrentIndex(6); // 30 px
+    CHECK(controller.config().corner == 1 && controller.config().margin == 30);
+    CHECK(overlayAtConfiguredAnchor());
+
+    // Test opens the modeless saver; saver edits live-apply while it is open.
+    saverTest->click();
+    CHECK(controller.saverOpen());
+    CHECK(controller.saverWindow() && controller.saverWindow()->isVisible());
+    SaverWidget* saverWidget = controller.saverWidget();
+    CHECK(saverWidget != nullptr);
+    CHECK(waitFor([&] { return saverWidget->hasFrame(); }, 10000));
+    CHECK(saverWidget->brightness() == 57);
+    const quint64 framesBefore = saverWidget->frameCount();
+    saverBrightness->setValue(61);
+    CHECK(controller.config().screenSaver.brightness == 61);
+    CHECK(waitFor([&] {
+        return saverWidget->brightness() == 61 &&
+               saverWidget->frameCount() > framesBefore;
+    }, 10000));
+    controller.closeSaver();
+    CHECK(!controller.saverOpen());
+    controller.saveNow();
+    Config persisted;
+    CHECK(loadConfig(profile.wstring(), persisted));
+    CHECK(samePersistentConfig(controller.config(), persisted));
+    CHECK(persisted.screenSaver.brightness == 61);
+    CHECK(persisted.screenSaver.fullMap);
+    CHECK(persisted.corner == 1 && persisted.margin == 30);
+
+    controller.shutdown();
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -2738,6 +3180,10 @@ int main() {
          testSettingsDialogGeneralPageContract},
         {"settings_dialog_readings_page_contract",
          testSettingsDialogReadingsPageContract},
+        {"settings_dialog_widget_page_contract",
+         testSettingsDialogWidgetPageContract},
+        {"settings_dialog_saver_page_and_shell_integration",
+         testSettingsDialogSaverPageAndShellIntegration},
         {"map_canvas_persistent_render_and_config", testMapCanvasPersistentRenderAndConfig},
         {"parent_directories_on_save", testParentDirectoriesCreatedOnSave},
         {"single_instance_ipc_and_quit", testSingleInstanceIpcAndQuit},

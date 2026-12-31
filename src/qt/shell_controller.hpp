@@ -67,7 +67,8 @@ public:
     // Settings edit contract (M5): mutate config()/screenSaver through the
     // dialog model, then call change() to persist with the legacy debounce and
     // refresh placement, map/saver views, tray text and visible windows live.
-    void change();
+    // saverOnly edits skip desktop/map reloads unless the saver is open.
+    void change(bool saverOnly = false);
     void placeOverlay();
     void updateModel(bool record, bool next);
     void updateWeather(Sample& sample, const Config& active, Tick utc);

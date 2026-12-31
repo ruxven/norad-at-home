@@ -3,17 +3,23 @@
 
 #include <QAbstractButton>
 #include <QCheckBox>
+#include <QColorDialog>
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QIcon>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QPixmap>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QShowEvent>
+#include <QSignalBlocker>
+#include <QSlider>
+#include <QSpinBox>
 #include <QTabWidget>
 #include <QTimer>
 #include <QUrl>
@@ -54,7 +60,8 @@ SettingsDialog::SettingsDialog(Config& config, Callbacks callbacks, QWidget* par
 
     buildGeneralPage();
     buildReadingsPage();
-    buildPlaceholderPages();
+    buildDisplayPage(false);
+    buildDisplayPage(true);
 
     auto* buttons = new QHBoxLayout();
     showHudButton_ = new QPushButton(this);
@@ -639,26 +646,370 @@ void SettingsDialog::buildReadingsPage() {
     tabs_->addTab(page, QString());
 }
 
-void SettingsDialog::buildPlaceholderPages() {
-    auto addPage = [this](const QString& objectName, const wchar_t* titleKey) {
-        auto* page = new QWidget(tabs_);
-        page->setObjectName(objectName);
-        auto* layout = new QVBoxLayout(page);
-        auto* title = new QLabel(page);
-        QFont font = title->font();
-        font.setBold(true);
-        title->setFont(font);
-        bindText(title, titleKey);
-        layout->addWidget(title);
-        auto* note = new QLabel(page);
-        note->setWordWrap(true);
-        bindText(note, L"Widget and screen saver controls arrive in M5C.");
-        layout->addWidget(note);
-        layout->addStretch(1);
-        tabs_->addTab(page, QString());
+void SettingsDialog::buildDisplayPage(bool saver) {
+    DisplayControls& c = saver ? saver_ : widget_;
+    c.saver = saver;
+    const QString prefix = saver ? QStringLiteral("saver") : QStringLiteral("widget");
+    auto* page = new QWidget(tabs_);
+    page->setObjectName(saver ? QStringLiteral("saverPage") : QStringLiteral("widgetPage"));
+    auto* layout = new QVBoxLayout(page);
+    layout->setContentsMargins(20, 18, 20, 18);
+    layout->setSpacing(10);
+
+    auto makeField = [this, page](const wchar_t* key, QWidget* control,
+                                  const QString& name) -> QWidget* {
+        auto* box = new QWidget(page);
+        auto* column = new QVBoxLayout(box);
+        column->setContentsMargins(0, 0, 0, 0);
+        column->setSpacing(4);
+        auto* label = new QLabel(box);
+        if (!name.isEmpty()) label->setObjectName(name + QStringLiteral("Label"));
+        bindText(label, key);
+        column->addWidget(label);
+        column->addWidget(control);
+        return box;
     };
-    addPage(QStringLiteral("widgetPage"), L"Widget");
-    addPage(QStringLiteral("saverPage"), L"Screen Saver");
+
+    if (!saver) {
+        c.widgetModeCheck = new QCheckBox(page);
+        c.widgetModeCheck->setObjectName(prefix + QStringLiteral("ModeCheck"));
+        bindText(c.widgetModeCheck, L"Widget mode");
+        layout->addWidget(c.widgetModeCheck);
+        connect(c.widgetModeCheck, &QCheckBox::toggled, this, [this](bool checked) {
+            if (syncing_) return;
+            config_.windowed = !checked;
+            notifyDisplayChanged(false);
+        });
+    }
+
+    // Primary color and brightness.
+    auto* colorRow = new QHBoxLayout();
+    auto* colorBox = new QWidget(page);
+    auto* colorColumn = new QVBoxLayout(colorBox);
+    colorColumn->setContentsMargins(0, 0, 0, 0);
+    colorColumn->setSpacing(4);
+    auto* colorLabel = new QLabel(colorBox);
+    colorLabel->setObjectName(prefix + QStringLiteral("PrimaryColorLabel"));
+    bindText(colorLabel, L"Primary color");
+    colorColumn->addWidget(colorLabel);
+    auto* colorButtons = new QHBoxLayout();
+    colorButtons->setSpacing(6);
+    c.colorButton = new QPushButton(colorBox);
+    c.colorButton->setObjectName(prefix + QStringLiteral("ColorButton"));
+    bindText(c.colorButton, L"Choose color");
+    c.resetColorButton = new QPushButton(colorBox);
+    c.resetColorButton->setObjectName(prefix + QStringLiteral("ResetColorButton"));
+    bindText(c.resetColorButton, L"Reset");
+    colorButtons->addWidget(c.colorButton);
+    colorButtons->addWidget(c.resetColorButton);
+    colorButtons->addStretch(1);
+    colorColumn->addLayout(colorButtons);
+    colorRow->addWidget(colorBox, 1);
+
+    auto* brightnessBox = new QWidget(page);
+    auto* brightnessColumn = new QVBoxLayout(brightnessBox);
+    brightnessColumn->setContentsMargins(0, 0, 0, 0);
+    brightnessColumn->setSpacing(4);
+    auto* brightnessHeader = new QHBoxLayout();
+    auto* brightnessLabel = new QLabel(brightnessBox);
+    brightnessLabel->setObjectName(prefix + QStringLiteral("BrightnessLabel"));
+    bindText(brightnessLabel, L"Brightness");
+    c.brightnessValue = new QLabel(brightnessBox);
+    c.brightnessValue->setObjectName(prefix + QStringLiteral("BrightnessValue"));
+    c.brightnessValue->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    c.brightnessValue->setMinimumWidth(48);
+    brightnessHeader->addWidget(brightnessLabel);
+    brightnessHeader->addStretch(1);
+    brightnessHeader->addWidget(c.brightnessValue);
+    brightnessColumn->addLayout(brightnessHeader);
+    c.brightnessSlider = new QSlider(Qt::Horizontal, brightnessBox);
+    c.brightnessSlider->setObjectName(prefix + QStringLiteral("BrightnessSlider"));
+    c.brightnessSlider->setRange(20, 100);
+    c.brightnessSlider->setSingleStep(1);
+    c.brightnessSlider->setPageStep(5);
+    c.brightnessSlider->setTickPosition(QSlider::TicksBelow);
+    c.brightnessSlider->setTickInterval(10);
+    brightnessColumn->addWidget(c.brightnessSlider);
+    colorRow->addWidget(brightnessBox, 1);
+    layout->addLayout(colorRow);
+
+    connect(c.colorButton, &QPushButton::clicked, this, [this, saver] {
+        DisplayOptions& display = displayOptions(saver);
+        const QColor picked = QColorDialog::getColor(
+            toQColor(display.color), this, translated(config_, L"Choose color"));
+        if (!picked.isValid()) return;
+        display.color = rgb(unsigned(picked.red()), unsigned(picked.green()),
+                            unsigned(picked.blue()));
+        notifyDisplayChanged(saver);
+    });
+    connect(c.resetColorButton, &QPushButton::clicked, this, [this, saver] {
+        DisplayOptions& display = displayOptions(saver);
+        display.color = display.skinPrimary();
+        notifyDisplayChanged(saver);
+    });
+    connect(c.brightnessSlider, &QSlider::valueChanged, this, [this, saver](int value) {
+        if (syncing_) return;
+        displayOptions(saver).brightness = value;
+        notifyDisplayChanged(saver);
+    });
+
+    // Monitor and widget-only anchor corner.
+    auto* monitorRow = new QHBoxLayout();
+    c.monitorCombo = new QComboBox(page);
+    c.monitorCombo->setObjectName(prefix + QStringLiteral("MonitorCombo"));
+    monitorRow->addWidget(makeField(L"Monitor", c.monitorCombo,
+                                    prefix + QStringLiteral("Monitor")), 1);
+    if (!saver) {
+        c.cornerCombo = new QComboBox(page);
+        c.cornerCombo->setObjectName(prefix + QStringLiteral("CornerCombo"));
+        for (const wchar_t* label : corners)
+            c.cornerCombo->addItem(translated(config_, label));
+        monitorRow->addWidget(makeField(L"Anchor corner", c.cornerCombo,
+                                        prefix + QStringLiteral("Corner")), 1);
+    }
+    layout->addLayout(monitorRow);
+    connect(c.monitorCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this, saver, &c](int index) {
+        if (syncing_ || index < 0) return;
+        displayOptions(saver).monitor =
+            toWString(c.monitorCombo->itemData(index).toString());
+        notifyDisplayChanged(saver);
+    });
+    if (c.cornerCombo) {
+        connect(c.cornerCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, [this](int index) {
+            if (syncing_ || index < 0 || index >= 4) return;
+            config_.corner = index;
+            notifyDisplayChanged(false);
+        });
+    }
+
+    auto addScale = [page](const QString& name) {
+        auto* combo = new QComboBox(page);
+        combo->setObjectName(name);
+        for (int value : scales) {
+            combo->addItem(QStringLiteral("%1%    ·    %2 px")
+                               .arg(value).arg(320 * value / 100));
+        }
+        return combo;
+    };
+    auto connectScale = [this, saver](QComboBox* combo) {
+        connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, [this, saver](int index) {
+            if (syncing_ || index < 0 || index >= int(std::size(scales))) return;
+            displayOptions(saver).scale = scales[index];
+            notifyDisplayChanged(saver);
+        });
+    };
+
+    if (!saver) {
+        auto* placementRow = new QHBoxLayout();
+        c.scaleCombo = addScale(prefix + QStringLiteral("ScaleCombo"));
+        placementRow->addWidget(makeField(L"UI scale", c.scaleCombo,
+                                          prefix + QStringLiteral("Scale")), 1);
+        c.marginCombo = new QComboBox(page);
+        c.marginCombo->setObjectName(prefix + QStringLiteral("MarginCombo"));
+        for (int value = 0; value <= 120; value += 5)
+            c.marginCombo->addItem(QStringLiteral("%1 px").arg(value));
+        placementRow->addWidget(makeField(L"Edge margin", c.marginCombo,
+                                          prefix + QStringLiteral("Margin")), 1);
+        layout->addLayout(placementRow);
+        connectScale(c.scaleCombo);
+        connect(c.marginCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, [this](int index) {
+            if (syncing_ || index < 0) return;
+            config_.margin = index * 5;
+            notifyDisplayChanged(false);
+        });
+
+        auto* gridRow = new QHBoxLayout();
+        auto makeDimension = [this, page, &gridRow, &prefix](
+                                 const wchar_t* key, const QString& name,
+                                 QSlider*& slider, QLabel*& readout) {
+            auto* box = new QWidget(page);
+            auto* column = new QVBoxLayout(box);
+            column->setContentsMargins(0, 0, 0, 0);
+            column->setSpacing(4);
+            auto* header = new QHBoxLayout();
+            auto* label = new QLabel(box);
+            label->setObjectName(prefix + name + QStringLiteral("Label"));
+            bindText(label, key);
+            readout = new QLabel(box);
+            readout->setObjectName(prefix + name + QStringLiteral("Value"));
+            readout->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            header->addWidget(label);
+            header->addStretch(1);
+            header->addWidget(readout);
+            column->addLayout(header);
+            slider = new QSlider(Qt::Horizontal, box);
+            slider->setObjectName(prefix + name + QStringLiteral("Slider"));
+            slider->setRange(1, maxGrid);
+            slider->setSingleStep(1);
+            slider->setPageStep(1);
+            slider->setTickPosition(QSlider::TicksBelow);
+            slider->setTickInterval(1);
+            column->addWidget(slider);
+            gridRow->addWidget(box, 1);
+        };
+        makeDimension(L"Width", QStringLiteral("Columns"),
+                      c.columnsSlider, c.columnsValue);
+        makeDimension(L"Height", QStringLiteral("Rows"),
+                      c.rowsSlider, c.rowsValue);
+        layout->addLayout(gridRow);
+        connect(c.columnsSlider, &QSlider::valueChanged, this, [this](int value) {
+            if (syncing_) return;
+            config_.columns = std::clamp(value, 1, maxGrid);
+            notifyDisplayChanged(false);
+        });
+        connect(c.rowsSlider, &QSlider::valueChanged, this, [this](int value) {
+            if (syncing_) return;
+            config_.rows = std::clamp(value, 1, maxGrid);
+            notifyDisplayChanged(false);
+        });
+    }
+
+    // Switching pace.
+    auto* paceRow = new QHBoxLayout();
+    c.switchCombo = new QComboBox(page);
+    c.switchCombo->setObjectName(prefix + QStringLiteral("SwitchCombo"));
+    for (int seconds : switchIntervals) {
+        QString text;
+        if (seconds == originalSwitchSeconds)
+            text = translated(config_, L"~4 s per shuffle (original)");
+        else if (seconds < 60)
+            text = toQString(format(config_.tr(L"~%d s per shuffle"), seconds));
+        else
+            text = toQString(format(config_.tr(
+                L"~%d min per shuffle"), seconds / 60));
+        c.switchCombo->addItem(text, seconds);
+    }
+    paceRow->addWidget(makeField(L"Switching pace", c.switchCombo,
+                                 prefix + QStringLiteral("Switch")), 1);
+    layout->addLayout(paceRow);
+    connect(c.switchCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this, saver](int index) {
+        if (syncing_ || index < 0 || index >= int(std::size(switchIntervals)))
+            return;
+        displayOptions(saver).switchSeconds = switchIntervals[index];
+        notifyDisplayChanged(saver);
+    });
+
+    // Shuffle controls: Widget has an immediate action plus automatic shuffle;
+    // Screen Saver has the single automatic shuffle switch.
+    auto* shuffleRow = new QHBoxLayout();
+    if (!saver) {
+        c.shuffleNowButton = new QPushButton(page);
+        c.shuffleNowButton->setObjectName(prefix + QStringLiteral("ShuffleNowButton"));
+        bindText(c.shuffleNowButton, L"Shuffle sections");
+        shuffleRow->addWidget(c.shuffleNowButton);
+        connect(c.shuffleNowButton, &QPushButton::clicked, this, [this] {
+            if (callbacks_.shuffleNow) callbacks_.shuffleNow();
+        });
+    }
+    c.shuffleCheck = new QCheckBox(page);
+    c.shuffleCheck->setObjectName(prefix + QStringLiteral("ShuffleCheck"));
+    bindText(c.shuffleCheck, saver ? L"Shuffle sections" : L"Automatic shuffle");
+    shuffleRow->addWidget(c.shuffleCheck);
+    shuffleRow->addStretch(1);
+    layout->addLayout(shuffleRow);
+    connect(c.shuffleCheck, &QCheckBox::toggled, this, [this, saver](bool on) {
+        if (syncing_) return;
+        displayOptions(saver).shuffle = on;
+        notifyDisplayChanged(saver);
+    });
+
+    c.animateCheck = new QCheckBox(page);
+    c.animateCheck->setObjectName(prefix + QStringLiteral("AnimateCheck"));
+    bindText(c.animateCheck, L"Fade between readings");
+    layout->addWidget(c.animateCheck);
+    connect(c.animateCheck, &QCheckBox::toggled, this, [this, saver](bool on) {
+        if (syncing_) return;
+        displayOptions(saver).animate = on;
+        notifyDisplayChanged(saver);
+    });
+
+    auto* mapRow = new QHBoxLayout();
+    c.fullMapCheck = new QCheckBox(page);
+    c.fullMapCheck->setObjectName(prefix + QStringLiteral("FullMapCheck"));
+    bindText(c.fullMapCheck, L"Full size map");
+    mapRow->addWidget(c.fullMapCheck);
+    mapRow->addStretch(1);
+    c.perReadingLabel = new QLabel(page);
+    c.perReadingLabel->setObjectName(prefix + QStringLiteral("PerReadingLabel"));
+    bindText(c.perReadingLabel, L"Per reading");
+    mapRow->addWidget(c.perReadingLabel);
+    c.mapHighlightsSpin = new QSpinBox(page);
+    c.mapHighlightsSpin->setObjectName(prefix + QStringLiteral("MapHighlightsSpin"));
+    c.mapHighlightsSpin->setRange(1, int(mapFeedLimit));
+    c.mapHighlightsSpin->setValue(int(mapFeedLimit) > 8 ? 8 : 1);
+    mapRow->addWidget(c.mapHighlightsSpin);
+    layout->addLayout(mapRow);
+    connect(c.fullMapCheck, &QCheckBox::toggled, this, [this, saver](bool on) {
+        if (syncing_) return;
+        displayOptions(saver).fullMap = on;
+        notifyDisplayChanged(saver);
+    });
+    connect(c.mapHighlightsSpin, QOverload<int>::of(&QSpinBox::valueChanged),
+            this, [this, saver](int value) {
+        if (syncing_) return;
+        DisplayOptions& display = displayOptions(saver);
+        if (value < 1 || value > int(mapFeedLimit) ||
+            value == int(display.mapStopLimit()))
+            return;
+        display.mapHighlights = value;
+        notifyDisplayChanged(saver);
+    });
+
+    // UI scale on the saver page shares this row with Skin; the widget's
+    // scale is beside edge margin above.
+    auto* styleRow = new QHBoxLayout();
+    if (saver) {
+        c.scaleCombo = addScale(prefix + QStringLiteral("ScaleCombo"));
+        styleRow->addWidget(makeField(L"UI scale", c.scaleCombo,
+                                      prefix + QStringLiteral("Scale")), 1);
+        connectScale(c.scaleCombo);
+    }
+    c.skinCombo = new QComboBox(page);
+    c.skinCombo->setObjectName(prefix + QStringLiteral("SkinCombo"));
+    {
+        const auto& list = skins();
+        auto addSkin = [this, &c, &list](size_t index) {
+            if (index >= list.size()) return;
+            c.skinCombo->addItem(
+                translated(config_, list[index].name.c_str()), int(index));
+        };
+        addSkin(Skin::Default);
+        if (list.size() > Skin::Quasar) addSkin(Skin::Quasar);
+        for (size_t i = 1; i < list.size(); ++i)
+            if (i != Skin::Quasar) addSkin(i);
+    }
+    styleRow->addWidget(makeField(L"Skin", c.skinCombo,
+                                  prefix + QStringLiteral("Skin")), 1);
+    if (!saver) styleRow->addStretch(1);
+    layout->addLayout(styleRow);
+    connect(c.skinCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this, saver, &c](int index) {
+        if (syncing_ || index < 0) return;
+        const int selected = c.skinCombo->itemData(index).toInt();
+        const auto& list = skins();
+        if (selected < 0 || selected >= int(list.size())) return;
+        DisplayOptions& display = displayOptions(saver);
+        display.skin = size_t(selected);
+        display.color = display.skinPrimary();
+        notifyDisplayChanged(saver);
+    });
+
+    if (saver) {
+        c.testButton = new QPushButton(page);
+        c.testButton->setObjectName(prefix + QStringLiteral("TestButton"));
+        bindText(c.testButton, L"Test");
+        connect(c.testButton, &QPushButton::clicked, this, [this] {
+            if (callbacks_.testSaver) callbacks_.testSaver();
+        });
+        layout->addWidget(c.testButton, 0, Qt::AlignLeft);
+    }
+    layout->addStretch(1);
+    tabs_->addTab(page, QString());
 }
 
 void SettingsDialog::updateTexts() {
@@ -680,6 +1031,166 @@ void SettingsDialog::updateReadingTexts() {
             const bool locked = row.lock->isChecked();
             row.lock->setText(locked ? kClosedLock : kOpenLock);
         }
+    }
+}
+
+void SettingsDialog::populateMonitorCombo(QComboBox* combo,
+                                          const std::wstring& monitor) {
+    if (!combo) return;
+    QSignalBlocker blocker(combo);
+    combo->clear();
+    combo->addItem(translated(config_, L"Primary display"), QString());
+    int selected = 0;
+    const auto displays = callbacks_.screens ? callbacks_.screens()
+                                             : std::vector<Screen>{};
+    for (size_t i = 0; i < displays.size(); ++i) {
+        const auto& screen = displays[i];
+        const long width = long(screen.work.right - screen.work.left);
+        const long height = long(screen.work.bottom - screen.work.top);
+        combo->addItem(
+            toQString(format(config_.tr(L"Display %u   ·   %ld × %ld"),
+                             unsigned(i + 1), width, height)),
+            toQString(screen.id));
+        if (screen.id == monitor) selected = int(i) + 1;
+    }
+    combo->setCurrentIndex(selected);
+}
+
+void SettingsDialog::updateDisplayTexts(bool saver) {
+    DisplayControls& c = saver ? saver_ : widget_;
+    if (c.cornerCombo) {
+        QSignalBlocker blocker(c.cornerCombo);
+        for (int i = 0; i < c.cornerCombo->count() && i < 4; ++i)
+            c.cornerCombo->setItemText(i, translated(config_, corners[i]));
+    }
+    if (c.switchCombo) {
+        QSignalBlocker blocker(c.switchCombo);
+        for (int i = 0; i < c.switchCombo->count() &&
+                        i < int(std::size(switchIntervals)); ++i) {
+            const int seconds = switchIntervals[i];
+            QString text;
+            if (seconds == originalSwitchSeconds)
+                text = translated(config_, L"~4 s per shuffle (original)");
+            else if (seconds < 60)
+                text = toQString(format(config_.tr(L"~%d s per shuffle"), seconds));
+            else
+                text = toQString(format(config_.tr(
+                    L"~%d min per shuffle"), seconds / 60));
+            c.switchCombo->setItemText(i, text);
+        }
+    }
+    if (c.skinCombo) {
+        QSignalBlocker blocker(c.skinCombo);
+        const auto& list = skins();
+        for (int i = 0; i < c.skinCombo->count(); ++i) {
+            const int index = c.skinCombo->itemData(i).toInt();
+            if (index >= 0 && index < int(list.size()))
+                c.skinCombo->setItemText(
+                    i, translated(config_, list[size_t(index)].name.c_str()));
+        }
+    }
+    if (c.monitorCombo)
+        populateMonitorCombo(c.monitorCombo, displayOptions(saver).monitor);
+    if (c.perReadingLabel) {
+        c.perReadingLabel->setText(
+            translated(config_, L"Per reading") +
+            QStringLiteral(" (1–%1)").arg(int(mapFeedLimit)));
+    }
+}
+
+void SettingsDialog::updateColorIcon(bool saver) {
+    DisplayControls& c = saver ? saver_ : widget_;
+    if (!c.colorButton) return;
+    QPixmap swatch(16, 16);
+    swatch.fill(toQColor(displayOptions(saver).color));
+    c.colorButton->setIcon(QIcon(swatch));
+    c.colorButton->setIconSize(QSize(16, 16));
+}
+
+void SettingsDialog::updateDimensionLabels(bool saver) {
+    if (saver) return;
+    DisplayControls& c = widget_;
+    if (!c.columnsValue || !c.rowsValue) return;
+    const auto displays = callbacks_.screens ? callbacks_.screens()
+                                             : std::vector<Screen>{};
+    if (displays.empty()) {
+        c.columnsValue->clear();
+        c.rowsValue->clear();
+        return;
+    }
+    Screen target = displays.front();
+    for (const auto& screen : displays) {
+        if (screen.id == config_.monitor) {
+            target = screen;
+            break;
+        }
+    }
+    const Grid grid = fitGrid(target, config_);
+    auto readout = [](int requested, int actual, int pixels) {
+        if (requested == actual)
+            return toQString(format(L"%d×  ·  %d px", actual, pixels));
+        return toQString(format(L"%d× → %d× · %d px", requested, actual, pixels));
+    };
+    c.columnsValue->setText(readout(config_.columns, grid.columns, grid.width()));
+    c.rowsValue->setText(readout(config_.rows, grid.rows, grid.height()));
+}
+
+void SettingsDialog::updateDisplayPage(bool saver) {
+    DisplayControls& c = saver ? saver_ : widget_;
+    DisplayOptions& display = displayOptions(saver);
+    if (c.widgetModeCheck) c.widgetModeCheck->setChecked(!config_.windowed);
+    updateColorIcon(saver);
+    if (c.brightnessSlider) c.brightnessSlider->setValue(display.brightness);
+    if (c.brightnessValue)
+        c.brightnessValue->setText(QStringLiteral("%1%").arg(display.brightness));
+    if (c.monitorCombo)
+        populateMonitorCombo(c.monitorCombo, display.monitor);
+    if (c.cornerCombo)
+        c.cornerCombo->setCurrentIndex(std::clamp(config_.corner, 0, 3));
+    if (c.scaleCombo) {
+        int selected = 0;
+        for (int i = 0; i < int(std::size(scales)); ++i) {
+            if (scales[i] == display.scale) {
+                selected = i;
+                break;
+            }
+        }
+        c.scaleCombo->setCurrentIndex(selected);
+    }
+    if (c.marginCombo) {
+        const int selected = std::clamp(config_.margin / 5, 0,
+                                        std::max(0, c.marginCombo->count() - 1));
+        c.marginCombo->setCurrentIndex(selected);
+    }
+    if (c.columnsSlider)
+        c.columnsSlider->setValue(std::clamp(config_.columns, 1, maxGrid));
+    if (c.rowsSlider)
+        c.rowsSlider->setValue(std::clamp(config_.rows, 1, maxGrid));
+    updateDimensionLabels(saver);
+    if (c.switchCombo) {
+        int selected = 0;
+        for (int i = 0; i < int(std::size(switchIntervals)); ++i) {
+            if (switchIntervals[i] == display.switchSeconds) {
+                selected = i;
+                break;
+            }
+        }
+        c.switchCombo->setCurrentIndex(selected);
+    }
+    if (c.shuffleCheck) c.shuffleCheck->setChecked(display.shuffle);
+    if (c.animateCheck) c.animateCheck->setChecked(display.animate);
+    if (c.fullMapCheck) c.fullMapCheck->setChecked(display.fullMap);
+    if (c.mapHighlightsSpin)
+        c.mapHighlightsSpin->setValue(int(display.mapStopLimit()));
+    if (c.skinCombo) {
+        int selected = 0;
+        for (int i = 0; i < c.skinCombo->count(); ++i) {
+            if (c.skinCombo->itemData(i).toInt() == int(display.skin)) {
+                selected = i;
+                break;
+            }
+        }
+        c.skinCombo->setCurrentIndex(selected);
     }
 }
 
@@ -750,6 +1261,8 @@ void SettingsDialog::retranslate() {
     }
     if (cityEdit_) cityEdit_->setPlaceholderText(translated(config_, L"Find a city or postal code"));
     updateReadingTexts();
+    updateDisplayTexts(false);
+    updateDisplayTexts(true);
     updateCityResults();
     syncing_ = prev;
     updateStatus();
@@ -877,6 +1390,8 @@ void SettingsDialog::sync() {
         warningLabel_->setText(warning);
     }
 
+    updateDisplayPage(false);
+    updateDisplayPage(true);
     syncing_ = prev;
     updateStatus();
 }
@@ -899,6 +1414,13 @@ void SettingsDialog::showEvent(QShowEvent* event) {
 void SettingsDialog::notifyChanged() {
     if (syncing_) return;
     if (callbacks_.changed) callbacks_.changed();
+    sync();
+}
+
+void SettingsDialog::notifyDisplayChanged(bool saverOnly) {
+    if (syncing_) return;
+    if (callbacks_.changedDisplay) callbacks_.changedDisplay(saverOnly);
+    else if (callbacks_.changed) callbacks_.changed();
     sync();
 }
 
