@@ -2,6 +2,7 @@
 #include "map_canvas.hpp"
 #include "overlay_widget.hpp"
 #include "placeholder_windows.hpp"
+#include "settings_dialog.hpp"
 #include "qt_util.hpp"
 #include "saver_window.hpp"
 #include "screensaver_widget.hpp"
@@ -265,10 +266,13 @@ void ShellController::ensurePlaceholderWindows() {
         }
     }
     if (!settingsWindow_) {
-        settingsWindow_ = new SettingsPlaceholder();
-        settingsWindow_->onShowHud = [this] { showHud(); };
-        settingsWindow_->onOpenMap = [this] { openMap(); };
-        settingsWindow_->onOpenAbout = [this] { openAbout(); };
+        SettingsDialog::Callbacks callbacks;
+        callbacks.changed = [this] { change(); };
+        callbacks.showHud = [this] { showHud(); };
+        callbacks.openMap = [this] { openMap(); };
+        callbacks.openAbout = [this] { openAbout(); };
+        callbacks.screens = [this] { return enumerateScreens(); };
+        settingsWindow_ = new SettingsDialog(config_, std::move(callbacks));
     }
     ensureSaverWindow();
 }
@@ -658,28 +662,40 @@ void ShellController::updateModel(bool record, bool next) {
 }
 
 void ShellController::updateWeather(Sample& sample, const Config& active, Tick utc) {
-    if (!active.wantsWeather() || !active.place.valid()) return;
-    const Place place = active.place;
-    if (place.name != weatherPlace_.name || place.lat != weatherPlace_.lat ||
-        place.lon != weatherPlace_.lon) {
-        weatherTask_ = {};
-        weatherPlace_ = place;
-        weather_ = WeatherCache{};
-        weather_.load(toWString(weatherPath_), place, utc);
+    if (active.wantsWeather() && active.place.valid()) {
+        const Place place = active.place;
+        if (place.name != weatherPlace_.name || place.lat != weatherPlace_.lat ||
+            place.lon != weatherPlace_.lon) {
+            weatherTask_ = {};
+            weatherPlace_ = place;
+            weather_ = WeatherCache{};
+            weather_.load(toWString(weatherPath_), place, utc);
+        }
+        if (weatherTask_.valid() &&
+            weatherTask_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            auto report = weatherTask_.get();
+            weather_.accept(std::move(report.weather), utc);
+            weather_.save(toWString(weatherPath_), place);
+        }
+        if (!weatherTask_.valid() && weather_.due(utc)) {
+            weather_.attempted = utc;
+            weather_.save(toWString(weatherPath_), place);
+            weatherTask_ = std::async(std::launch::async, forecast, place);
+        }
+        applyWeather(sample, weather_.data, config_, utc);
+        sample.weatherUnavailable = weather_.failed() && !weatherTask_.valid();
     }
-    if (weatherTask_.valid() &&
-        weatherTask_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-        auto report = weatherTask_.get();
-        weather_.accept(std::move(report.weather), utc);
-        weather_.save(toWString(weatherPath_), place);
+    // Keep the Settings General page status in sync with the legacy dialog.
+    if (settingsWindow_) {
+        std::wstring status;
+        Tick fetched = 0;
+        if (active.wantsWeather() && active.place.valid()) {
+            if (weatherTask_.valid()) status = L"Updating forecast…";
+            else if (weather_.failed()) status = L"Forecast unavailable. Next check in an hour.";
+            else fetched = weather_.data.fetched;
+        }
+        settingsWindow_->setWeatherStatus(status, fetched);
     }
-    if (!weatherTask_.valid() && weather_.due(utc)) {
-        weather_.attempted = utc;
-        weather_.save(toWString(weatherPath_), place);
-        weatherTask_ = std::async(std::launch::async, forecast, place);
-    }
-    applyWeather(sample, weather_.data, config_, utc);
-    sample.weatherUnavailable = weather_.failed() && !weatherTask_.valid();
 }
 
 void ShellController::applyChangedActiveView() {
@@ -901,12 +917,12 @@ void ShellController::setCorner(int corner) {
 
 void ShellController::openSettings() {
     ensurePlaceholderWindows();
-    refreshPlaceholderWindows();
     if (!settingsWindow_) return;
+    settingsWindow_->reloadStartup();
+    settingsWindow_->sync();
     settingsWindow_->show();
     settingsWindow_->raise();
     settingsWindow_->activateWindow();
-    refreshPlaceholderWindows();
 }
 
 void ShellController::openAbout() {
@@ -1064,9 +1080,8 @@ void ShellController::refreshPlaceholderWindows() {
         mapWindow_->retranslate(config_);
         mapWindow_->refreshText(summary);
     }
-    if (settingsWindow_) {
-        settingsWindow_->retranslate(config_);
-        settingsWindow_->refreshText(summary);
+    if (settingsWindow_ && settingsWindow_->isVisible()) {
+        settingsWindow_->sync();
     }
     if (saverWindow_)
         saverWindow_->setWindowTitle(translated(config_, L"Screensaver"));

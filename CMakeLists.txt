@@ -69,6 +69,7 @@ set(NORAD_CORE_SOURCES_NEUTRAL
 # Win32/UI/network/system-coupled or still Win32-API-dependent sources.
 if(NOT WIN32)
   list(APPEND NORAD_CORE_SOURCES_NEUTRAL
+    src/platform/startup_posix.cpp
     src/platform/system_posix.cpp
   )
 endif()
@@ -169,6 +170,7 @@ if(WIN32)
   # full legacy norad_core archive into norad-at-home-qt.exe.
   add_library(norad_core_neutral STATIC ${NORAD_CORE_SOURCES_NEUTRAL}
     src/platform/storage_win32.cpp src/platform/paths_win32.cpp
+    src/startup.cpp
     src/telemetry.cpp src/metrics.cpp src/cooling.cpp src/media.cpp src/system.cpp)
   target_compile_definitions(norad_core_neutral PUBLIC UNICODE _UNICODE)
   # The Qt QtHttpClient backend supplies the neutral network transport.
@@ -325,6 +327,8 @@ if(NORAD_BUILD_QT)
       src/qt/qt_paths.cpp
       src/qt/saver_window.cpp
       src/qt/saver_window.hpp
+      src/qt/settings_dialog.cpp
+      src/qt/settings_dialog.hpp
       src/qt/screensaver_widget.cpp
       src/qt/screensaver_widget.hpp
       src/qt/screensaver_worker.cpp

@@ -4,6 +4,7 @@
 #include "qt/overlay_widget.hpp"
 #include "qt/placeholder_windows.hpp"
 #include "qt/saver_window.hpp"
+#include "qt/settings_dialog.hpp"
 #include "qt/screensaver_widget.hpp"
 #include "qt/screensaver_worker.hpp"
 #include "qt/shell_controller.hpp"
@@ -16,12 +17,16 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
+#include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QPainter>
 #include <QProcess>
@@ -31,6 +36,7 @@
 #include <QScreen>
 #include <QStandardPaths>
 #include <QSystemTrayIcon>
+#include <QTabWidget>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QThread>
@@ -2320,6 +2326,398 @@ bool testSaverCloseRestoresPlacementAndNormalState() {
     return true;
 }
 
+
+class FakeSearchClient final : public HttpClient {
+public:
+    bool fail = false;
+    int calls = 0;
+    std::vector<HttpRequest> requests;
+    HttpResponse fetch(const HttpRequest& request) override {
+        ++calls;
+        requests.push_back(request);
+        HttpResponse response;
+        if (fail) {
+            response.status = 500;
+            return response;
+        }
+        response.status = 200;
+        response.body = R"({"results":[
+            {"name":"Oslo","latitude":59.9139,"longitude":10.7522,
+             "admin1":"Oslo","country_code":"NO"}]})";
+        return response;
+    }
+};
+
+bool testSettingsDialogGeneralPageContract() {
+    const auto root = tempRoot("m5b-general");
+    const auto profile = root / "profile.json";
+    Config seed;
+    seed.windowed = false;
+    seed.setAllReadings(false);
+    seed.setReading(Cpu, true);
+    seed.setReading(Clock, true);
+    seed.fahrenheit = true;
+    seed.useUtc = false;
+    seed.alertsOnly = false;
+    seed.language = Language::English;
+    seed.place = Place{L"Tokyo", 35.6895, 139.6917, L", JP"};
+    CHECK(saveConfig(profile.wstring(), seed));
+
+    FakeSearchClient fake;
+    setHttpClient(&fake);
+    {
+        ShellController controller;
+        CHECK(controller.initialize(QString::fromStdWString(profile.wstring()), true));
+        controller.start(false, false, false, false, false);
+        controller.openSettings();
+        SettingsDialog* dlg = controller.settingsWindow();
+        CHECK(dlg && dlg->isVisible());
+        auto* tabs = dlg->findChild<QTabWidget*>(QStringLiteral("settingsTabs"));
+        CHECK(tabs && tabs->count() == 4);
+        CHECK(tabs->tabText(0) == translated(controller.config(), L"General"));
+        CHECK(tabs->tabText(1) == translated(controller.config(), L"Readings"));
+        CHECK(tabs->tabText(2) == translated(controller.config(), L"Widget"));
+        CHECK(tabs->tabText(3) == translated(controller.config(), L"Screen Saver"));
+        CHECK(dlg->findChild<QWidget*>(QStringLiteral("generalPage")) != nullptr);
+        CHECK(dlg->findChild<QWidget*>(QStringLiteral("readingsPage")) != nullptr);
+        CHECK(dlg->findChild<QWidget*>(QStringLiteral("widgetPage")) != nullptr);
+        CHECK(dlg->findChild<QWidget*>(QStringLiteral("saverPage")) != nullptr);
+
+        auto* startupCheck = dlg->findChild<QCheckBox*>(QStringLiteral("runAtStartupCheck"));
+        CHECK(startupCheck != nullptr);
+#ifdef Q_OS_WIN
+        CHECK(startupCheck->isEnabled());
+#else
+        CHECK(!startupCheck->isEnabled());
+#endif
+        auto* useUtc = dlg->findChild<QCheckBox*>(QStringLiteral("useUtcCheck"));
+        auto* alertsOnly = dlg->findChild<QCheckBox*>(QStringLiteral("alertsOnlyCheck"));
+        auto* unitC = dlg->findChild<QPushButton*>(QStringLiteral("unitCButton"));
+        auto* unitF = dlg->findChild<QPushButton*>(QStringLiteral("unitFButton"));
+        auto* language = dlg->findChild<QComboBox*>(QStringLiteral("languageCombo"));
+        auto* place = dlg->findChild<QLabel*>(QStringLiteral("currentPlaceLabel"));
+        CHECK(useUtc && alertsOnly && unitC && unitF && language && place);
+        CHECK(!useUtc->isChecked() && !alertsOnly->isChecked());
+        CHECK(unitF->isChecked() && !unitC->isChecked());
+        CHECK(language->currentIndex() == int(Language::English));
+        CHECK(language->count() == int(std::size(locales)));
+        CHECK(place->text() == QStringLiteral("Tokyo, JP"));
+
+        useUtc->click();
+        CHECK(controller.config().useUtc && useUtc->isChecked());
+        auto* clockReading = dlg->findChild<QCheckBox*>(
+            QStringLiteral("reading_%1").arg(int(Clock)));
+        CHECK(clockReading &&
+              clockReading->text() == translated(controller.config(), L"UTC clock"));
+        alertsOnly->click();
+        CHECK(controller.config().alertsOnly && alertsOnly->isChecked());
+        unitC->click();
+        CHECK(!controller.config().fahrenheit && unitC->isChecked() && !unitF->isChecked());
+        unitF->click();
+        CHECK(controller.config().fahrenheit && unitF->isChecked() && !unitC->isChecked());
+
+        // Language changes retranslate the dialog immediately in place.
+        language->setCurrentIndex(int(Language::Japanese));
+        const Config& jp = controller.config();
+        CHECK(jp.language == Language::Japanese);
+        CHECK(tabs->tabText(0) == translated(jp, L"General"));
+        CHECK(tabs->tabText(1) == translated(jp, L"Readings"));
+        CHECK(tabs->tabText(2) == translated(jp, L"Widget"));
+        CHECK(tabs->tabText(3) == translated(jp, L"Screen Saver"));
+        CHECK(useUtc->text() == translated(jp, L"Use UTC (Zulu)"));
+        CHECK(alertsOnly->text() == translated(jp, L"Alerts only"));
+        CHECK(dlg->windowTitle().contains(translated(jp, L"Settings")));
+        CHECK(hasButtonText(dlg, translated(jp, L"S&how HUD")));
+        CHECK(hasButtonText(dlg, translated(jp, L"Map window")));
+        CHECK(hasButtonText(dlg, translated(jp, L"Close window")));
+        CHECK(clockReading->text() == translated(jp, L"UTC clock"));
+
+        auto* cityEdit = dlg->findChild<QLineEdit*>(QStringLiteral("citySearchEdit"));
+        auto* searchButton = dlg->findChild<QPushButton*>(QStringLiteral("citySearchButton"));
+        auto* cityResults = dlg->findChild<QComboBox*>(QStringLiteral("cityResultsCombo"));
+        auto* status = dlg->findChild<QLabel*>(QStringLiteral("locationStatusLabel"));
+        CHECK(cityEdit && searchButton && cityResults && status);
+
+        cityEdit->setText(QStringLiteral("A"));
+        searchButton->click();
+        CHECK(fake.calls == 0);
+        CHECK(status->text() == translated(jp, L"Enter at least two characters."));
+        CHECK(!cityResults->isEnabled() || cityResults->count() == 1);
+
+        cityEdit->setText(QStringLiteral("Oslo"));
+        searchButton->click();
+        CHECK(waitFor([&] {
+            return fake.calls == 1 && searchButton->isEnabled() &&
+                   status->text() == translated(jp, L"Choose a matching city from the list.");
+        }, 3000));
+        CHECK(fake.requests.size() == 1);
+        CHECK(fake.requests[0].url.rfind(
+                  L"https://geocoding-api.open-meteo.com/v1/search?", 0) == 0);
+        CHECK(fake.requests[0].url.find(L"name=Oslo") != wstring::npos);
+        CHECK(cityResults->count() == 2);
+        CHECK(cityResults->itemText(1) == QStringLiteral("Oslo, NO"));
+        cityResults->setCurrentIndex(1);
+        CHECK(controller.config().place.name == L"Oslo");
+        CHECK(controller.config().place.region == L", NO");
+        CHECK(std::abs(controller.config().place.lat - 59.9139) < 1e-9);
+        CHECK(std::abs(controller.config().place.lon - 10.7522) < 1e-9);
+        CHECK(place->text() == QStringLiteral("Oslo, NO"));
+        CHECK(status->text() == translated(jp, L"Weather is off."));
+
+        fake.fail = true;
+        cityEdit->setText(QStringLiteral("Nowhere"));
+        searchButton->click();
+        CHECK(waitFor([&] {
+            return fake.calls == 2 &&
+                   status->text() ==
+                       translated(jp, L"Search failed. Check your internet connection.");
+        }, 3000));
+        CHECK(cityResults->count() == 1);
+        CHECK(cityResults->itemText(0) == translated(jp, L"No results"));
+
+        // Selected values live-apply and persist through the debounced save.
+        CHECK(waitFor([&] {
+            Config onDisk;
+            return loadConfig(profile.wstring(), onDisk) &&
+                   onDisk.useUtc && onDisk.alertsOnly && onDisk.fahrenheit &&
+                   onDisk.language == Language::Japanese &&
+                   onDisk.place.name == L"Oslo";
+        }, 3000));
+        controller.saveNow();
+        Config persisted;
+        CHECK(loadConfig(profile.wstring(), persisted));
+        CHECK(persisted.useUtc && persisted.alertsOnly && persisted.fahrenheit);
+        CHECK(persisted.language == Language::Japanese);
+        CHECK(persisted.place.name == L"Oslo");
+        controller.shutdown();
+    }
+    setHttpClient(nullptr);
+    {
+        // Weather status is driven by the shell and cleared when weather is
+        // off; forecast times follow the config timezone and language.
+        Config weather;
+        weather.language = Language::Japanese;
+        weather.useUtc = true;
+        weather.setAllReadings(false);
+        weather.setReading(Weather, true);
+        SettingsDialog::Callbacks callbacks;
+        SettingsDialog dlg(weather, callbacks);
+        auto* status = dlg.findChild<QLabel*>(QStringLiteral("locationStatusLabel"));
+        CHECK(status != nullptr);
+        dlg.setWeatherStatus(L"Updating forecast…");
+        CHECK(status->text() == translated(weather, L"Updating forecast…"));
+        dlg.setWeatherStatus({}, 1700000000);
+        const CalendarTime shown = weather.displayTime(1700000000);
+        CHECK(status->text() == toQString(format(weather.tr(
+            L"Forecast updated at %02d:%02d. Hourly updates. Rain shows each day's highest hourly chance."),
+            int(shown.wHour), int(shown.wMinute))));
+        weather.setReading(Weather, false);
+        dlg.sync();
+        CHECK(status->text() == translated(weather, L"Weather is off."));
+        weather.language = Language::German;
+        dlg.sync();
+        CHECK(status->text() == translated(weather, L"Weather is off."));
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    return true;
+}
+
+bool testSettingsDialogReadingsPageContract() {
+    Config cfg;
+    cfg.windowed = false;
+    cfg.setAllReadings(false);
+    cfg.graph = false;
+    cfg.meter = false;
+    cfg.columns = 1;
+    cfg.rows = 1;
+    cfg.scale = 75;
+    cfg.monitor = L"small";
+    cfg.language = Language::English;
+    cfg.setReading(Cpu, true);
+    cfg.setReading(Ram, true);
+    cfg.setReading(Aircraft, true);
+    cfg.setReading(Marine, true);
+    cfg.setReading(Satellites, true);
+    cfg.setReading(Repeater, true);
+    cfg.setReading(LaunchBar, true);
+
+    int changes = 0;
+    SettingsDialog::Callbacks callbacks;
+    callbacks.changed = [&] { ++changes; };
+    callbacks.screens = [] {
+        Screen screen;
+        screen.id = L"small";
+        screen.work = {0, 0, 240, 240};
+        screen.dpi = 96;
+        screen.primary = true;
+        return std::vector<Screen>{screen};
+    };
+    SettingsDialog dlg(cfg, callbacks);
+    dlg.show();
+
+    auto* tabs = dlg.findChild<QTabWidget*>(QStringLiteral("settingsTabs"));
+    CHECK(tabs && tabs->count() == 4);
+    auto* scroll = dlg.findChild<QWidget*>(QStringLiteral("readingsScroll"));
+    CHECK(scroll != nullptr);
+    for (int i = 0; i < ModeCount - 1; ++i) {
+        CHECK(dlg.findChild<QPushButton*>(
+                  QStringLiteral("readingCategory_%1").arg(i)) != nullptr);
+        CHECK(dlg.findChild<QLabel*>(QStringLiteral("section_%1").arg(i)) != nullptr);
+    }
+    auto reading = [&](Metric id) {
+        return dlg.findChild<QCheckBox*>(
+            QStringLiteral("reading_%1").arg(int(id)));
+    };
+    auto lock = [&](Metric id) {
+        return dlg.findChild<QPushButton*>(
+            QStringLiteral("lock_%1").arg(int(id)));
+    };
+
+    auto* mode = dlg.findChild<QComboBox*>(QStringLiteral("modeCombo"));
+    auto* priority = dlg.findChild<QCheckBox*>(QStringLiteral("eventPriorityCheck"));
+    auto* tones = dlg.findChild<QCheckBox*>(QStringLiteral("soundEffectsCheck"));
+    CHECK(mode && priority && tones);
+    CHECK(mode->count() == ModeCount);
+    mode->setCurrentIndex(int(TrafficMode));
+    CHECK(cfg.mode == TrafficMode);
+    CHECK(cfg.on(Aircraft) && cfg.on(Marine) && !cfg.on(Cpu));
+    CHECK(reading(Aircraft)->isChecked() && !reading(Cpu)->isChecked());
+    const int afterMode = changes;
+    CHECK(afterMode > 0);
+    priority->click();
+    CHECK(!cfg.priority);
+    tones->click();
+    CHECK(cfg.tones);
+    CHECK(changes == afterMode + 2);
+
+    // Toggle-all clears every reading and surfaces the all-off warning.
+    auto* toggleAll = dlg.findChild<QPushButton*>(QStringLiteral("toggleAllReadings"));
+    auto* warning = dlg.findChild<QLabel*>(QStringLiteral("readingsWarning"));
+    CHECK(toggleAll && warning);
+    CHECK(toggleAll->text() == translated(cfg, L"Clear all"));
+    toggleAll->click();
+    CHECK(!cfg.anyReading());
+    CHECK(toggleAll->text() == translated(cfg, L"Turn all on"));
+    CHECK(warning->text() == translated(cfg,
+        L"All off. “Turn all on” includes network probes, audio analysis and app names."));
+    toggleAll->click();
+    CHECK(cfg.anyReading());
+    CHECK(toggleAll->text() == translated(cfg, L"Clear all"));
+    CHECK(warning->text().isEmpty());
+
+    // Reading-specific options follow their parent reading and preserve state.
+    auto* airMap = dlg.findChild<QCheckBox*>(QStringLiteral("option_AirMap"));
+    CHECK(airMap && airMap->isEnabled() && airMap->isChecked());
+    reading(Aircraft)->click();
+    CHECK(!cfg.on(Aircraft));
+    CHECK(!airMap->isEnabled() && !airMap->isChecked());
+    CHECK(cfg.aircraftMap);
+    reading(Aircraft)->click();
+    CHECK(cfg.on(Aircraft) && airMap->isEnabled() && airMap->isChecked());
+
+    auto* government = dlg.findChild<QCheckBox*>(QStringLiteral("option_GovernmentOnly"));
+    CHECK(government && government->isEnabled());
+    government->click();
+    CHECK(cfg.governmentAircraftOnly);
+
+    // Repeater filters keep at least one mode selected and disable with Repeater.
+    auto* fm = dlg.findChild<QCheckBox*>(QStringLiteral("radioFilter_0"));
+    auto* dmr = dlg.findChild<QCheckBox*>(QStringLiteral("radioFilter_1"));
+    auto* dstar = dlg.findChild<QCheckBox*>(QStringLiteral("radioFilter_2"));
+    auto* fusion = dlg.findChild<QCheckBox*>(QStringLiteral("radioFilter_3"));
+    auto* band2m = dlg.findChild<QCheckBox*>(QStringLiteral("radioFilter_4"));
+    CHECK(fm && dmr && dstar && fusion && band2m);
+    CHECK(fm->isEnabled() && fm->isChecked() && band2m->isChecked());
+    fm->click();
+    CHECK(cfg.radioModes == 14);
+    dmr->click();
+    CHECK(cfg.radioModes == 12);
+    dstar->click();
+    CHECK(cfg.radioModes == 8);
+    fusion->click();
+    CHECK(cfg.radioModes == 8);
+    CHECK(fusion->isChecked());
+    band2m->click();
+    CHECK(cfg.radioBands == 6);
+    reading(Repeater)->click();
+    CHECK(!cfg.on(Repeater));
+    CHECK(!fm->isEnabled() && !fm->isChecked() && !band2m->isEnabled());
+    CHECK(cfg.radioModes == 8 && cfg.radioBands == 6);
+    reading(Repeater)->click();
+    CHECK(fm->isEnabled() && !fm->isChecked() && fusion->isChecked() &&
+          !band2m->isChecked());
+
+    // Launch options follow the launch reading and persist while disabled.
+    auto* radius = dlg.findChild<QComboBox*>(QStringLiteral("launchRadiusCombo"));
+    auto* spaceX = dlg.findChild<QCheckBox*>(QStringLiteral("option_SpaceXOnly"));
+    auto* hideEmpty = dlg.findChild<QCheckBox*>(QStringLiteral("option_HideEmpty"));
+    CHECK(radius && spaceX && hideEmpty);
+    CHECK(radius->isEnabled() && radius->currentIndex() == 2);
+    radius->setCurrentIndex(3);
+    CHECK(cfg.launchRadius == 750);
+    spaceX->click();
+    CHECK(cfg.spaceXOnly);
+    reading(LaunchBar)->click();
+    CHECK(!cfg.launches);
+    CHECK(!radius->isEnabled() && !spaceX->isEnabled() && !hideEmpty->isEnabled());
+    CHECK(cfg.launchRadius == 750 && cfg.spaceXOnly);
+    reading(LaunchBar)->click();
+    CHECK(radius->isEnabled() && radius->currentIndex() == 3);
+
+    // The single-slot grid allows one narrow lock; the next lock is rejected
+    // with the legacy warning until the existing lock is released.
+    cfg.setAllReadings(false);
+    cfg.setReading(Cpu, true);
+    cfg.setReading(Ram, true);
+    cfg.setReading(LaunchBar, true);
+    cfg.graph = false;
+    cfg.meter = false;
+    dlg.sync();
+    auto* lockCpu = lock(Cpu);
+    auto* lockRam = lock(Ram);
+    auto* lockWeather = lock(Weather);
+    CHECK(lockCpu && lockRam && lockWeather);
+    CHECK(lockCpu->isEnabled() && lockRam->isEnabled());
+    CHECK(!lockWeather->isEnabled());
+    lockCpu->click();
+    CHECK(cfg.locks[Cpu]);
+    CHECK(warning->text().isEmpty());
+    lockRam->click();
+    CHECK(!cfg.locks[Ram]);
+    CHECK(warning->text() == translated(cfg,
+        L"No free slots. Unlock a reading or enlarge the grid."));
+    lockCpu->click();
+    CHECK(!cfg.locks[Cpu]);
+    CHECK(warning->text().isEmpty());
+    lockRam->click();
+    CHECK(cfg.locks[Ram]);
+
+    // Non-sensor rows (launch, music, meter, history) are lockable wide rows.
+    auto* lockLaunch = lock(LaunchBar);
+    CHECK(lockLaunch && lockLaunch->isEnabled());
+    lockLaunch->click();
+    CHECK(cfg.locks[LaunchBar]);
+
+    // Explicit Default mode resets switches and locks.
+    mode->setCurrentIndex(int(AllMode));
+    CHECK(cfg.mode == AllMode);
+    CHECK(!cfg.locks[Ram]);
+    CHECK(cfg.on(Cpu) && cfg.on(Ram));
+
+    // In-place retranslation updates tabs, reading labels and mode items.
+    cfg.language = Language::German;
+    dlg.sync();
+    CHECK(tabs->tabText(0) == translated(cfg, L"General"));
+    CHECK(tabs->tabText(1) == translated(cfg, L"Readings"));
+    CHECK(mode->itemText(int(AllMode)) == translated(cfg, modes[AllMode]));
+    CHECK(reading(Aircraft)->text() == translated(cfg, L"Flight grid"));
+    CHECK(reading(Cpu)->text() == translated(cfg, L"CPU load"));
+    CHECK(reading(Aircraft)->text() != QStringLiteral("Flight grid"));
+    dlg.close();
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -2336,6 +2734,10 @@ int main() {
          testLegacyProfileRoundTripThroughQtController},
         {"settings_live_apply_and_persistence_contract",
          testSettingsLiveApplyAndPersistenceContract},
+        {"settings_dialog_general_page_contract",
+         testSettingsDialogGeneralPageContract},
+        {"settings_dialog_readings_page_contract",
+         testSettingsDialogReadingsPageContract},
         {"map_canvas_persistent_render_and_config", testMapCanvasPersistentRenderAndConfig},
         {"parent_directories_on_save", testParentDirectoriesCreatedOnSave},
         {"single_instance_ipc_and_quit", testSingleInstanceIpcAndQuit},

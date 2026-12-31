@@ -51,24 +51,4 @@ private:
     QPushButton* closeButton_ = nullptr;
 };
 
-class SettingsPlaceholder : public PlaceholderDialog {
-public:
-    explicit SettingsPlaceholder(QWidget* parent = nullptr);
-
-    std::function<void()> onShowHud;
-    std::function<void()> onOpenMap;
-    std::function<void()> onOpenAbout;
-
-    void refreshText(const QString& summary);
-    void retranslate(const Config& config);
-
-private:
-    QLabel* title_ = nullptr;
-    QLabel* summary_ = nullptr;
-    QPushButton* hud_ = nullptr;
-    QPushButton* map_ = nullptr;
-    QPushButton* about_ = nullptr;
-    QPushButton* closeButton_ = nullptr;
-};
-
 } // namespace hud::qt

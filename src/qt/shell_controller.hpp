@@ -25,7 +25,7 @@ class OverlayWidget;
 class SaverWidget;
 class SaverWindow;
 class SaverWorker;
-class SettingsPlaceholder;
+class SettingsDialog;
 
 // Owns the M2 Qt application state: config load/save, screen placement,
 // tray menu, placeholder overlay/windows and the model ticking clock.
@@ -89,7 +89,7 @@ public:
 
     OverlayWidget* overlay() const { return overlay_; }
     MapPlaceholder* mapWindow() const { return mapWindow_; }
-    SettingsPlaceholder* settingsWindow() const { return settingsWindow_; }
+    SettingsDialog* settingsWindow() const { return settingsWindow_; }
     SaverWindow* saverWindow() const { return saverWindow_; }
     SaverWidget* saverWidget() const { return saverWidget_; }
     bool saverOpen() const { return saverOpen_; }
@@ -181,7 +181,7 @@ private:
 
     OverlayWidget* overlay_ = nullptr;
     MapPlaceholder* mapWindow_ = nullptr;
-    SettingsPlaceholder* settingsWindow_ = nullptr;
+    SettingsDialog* settingsWindow_ = nullptr;
     SaverWindow* saverWindow_ = nullptr;
     SaverWidget* saverWidget_ = nullptr;
     QThread* saverThread_ = nullptr;
