@@ -126,6 +126,7 @@ struct Sampler::Impl {
     PDH_HQUERY query=nullptr;
     PDH_HCOUNTER engines=nullptr;
     vector<Reading> drives;
+    Reading cpu;
     std::unique_ptr<MediaReader> player;
     std::unique_ptr<CoolingReader> cooling;
     Impl(){CoInitializeEx(nullptr,COINIT_MULTITHREADED);}
@@ -203,10 +204,19 @@ Sample Sampler::poll(unsigned mask,const wstring& monitor,bool displayChanged,bo
     FILETIME idle,kernel,user;
     if((mask&bit(Cpu))&&GetSystemTimes(&idle,&kernel,&user)){
         Tick total=ticks(kernel)+ticks(user), rest=ticks(idle);
-        if(a.kernel && total>a.kernel && rest>=a.idle && rest-a.idle<=total-a.kernel)
+        if(a.kernel && total>a.kernel && rest>=a.idle && rest-a.idle<=total-a.kernel){
             percent(s[Cpu],100.*(1.-double(rest-a.idle)/(total-a.kernel)),L"CPU LOAD",L"CPU",L"30s PEAK",L"");
+            a.cpu=s[Cpu];
+        }else if(a.kernel && total==a.kernel && !a.cpu.digits.empty()){
+            // GetSystemTimes updates on the Windows scheduler tick. Rapid
+            // consecutive polls can fall inside one tick; keep the last valid
+            // CPU reading instead of briefly dropping the instrument.
+            s[Cpu]=a.cpu;
+        }
         a.kernel=total;a.idle=rest;
-    }else a.kernel=0;
+    }else{
+        a.kernel=0;a.cpu={};
+    }
     constexpr double GiB=1073741824.;
     if(mask&bit(SystemInfo)){
         if(displayChanged || now>=a.infoDue || elapsed>5000 || monitor!=a.monitor){

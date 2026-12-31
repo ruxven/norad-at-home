@@ -105,7 +105,9 @@ runs are pixel-identical, and deliberate regeneration is byte-identical.
 Missing, corrupt, wrong-sized, and regenerated references were exercised.
 
 See [M3C-golden-images.md](M3C-golden-images.md) for commands, comparator
-details, font limitations, and regeneration instructions.
+details, font limitations, and regeneration instructions. The Windows Qt run
+with matched JetBrains fonts is documented in
+[M3E-windows-evidence.md](M3E-windows-evidence.md).
 
 ## Timing evidence
 
@@ -126,7 +128,10 @@ Selected pacing means over 3-second runs:
 `docs/porting/M3D-timing-linux.json` contains complete distributions and host
 metadata. [M3D-timing.md](M3D-timing.md) explains the measurement boundaries.
 The previous roughly 40–41 ms map interval was the idle-delay scheduling bug;
-the current map interval includes render cost correctly.
+the current map interval includes render cost correctly. A Windows 10 QEMU
+run is recorded in `docs/porting/M3D-timing-win10.json`; it used Qt 6.8.3
+offscreen and fixed a Windows FILETIME unit-conversion bug that had reported
+CPU 1000 times too small.
 
 ## Validation matrix
 
@@ -164,21 +169,43 @@ GDI+ imports as expected. This checks the link boundary directly instead of
 inferring it from the source list. The full matrix log is
 `/tmp/opencode/mingw-qt-m3.log`.
 
+## Windows runtime evidence
+
+A Windows 10 Enterprise Evaluation 22H2 QEMU/KVM guest ran the deployed Qt
+6.8.3 bundle. The full offscreen run exited 0 for `legacy_tests`,
+`legacy_test_updater`, `qt_gdiplus_tests` (6/6), `qt_golden_tests`,
+`qt_shell_tests` (14/14), `qt_timing`, `qt_golden_win_capture`, and the app
+smoke/`--quit` checks. The interactive desktop check opened the overlay-only
+window, opened the map through second-instance `--map` IPC, and exited 0 after
+`--quit`. Golden comparisons passed under `fonts-jetbrains/` at 0.57%,
+0.44%, 1.02%, and 1.88% normalized for overlay, screensaver, full-map
+screensaver, and map-window. The timing probe reports `valid: true` with
+process CPU now consistent with wall time.
+
+The lane also fixed a Windows shutdown race: deletion of the shell widgets and
+queued animation-driver cleanup now complete before `QApplication` static
+teardown, avoiding an exit access violation in `qt_watch_adopted_thread`.
+Scripts, logs, screenshots, captures, and caveats are in
+[M3E-windows-evidence.md](M3E-windows-evidence.md).
+
 ## Limits and deferred work
 
-- No Windows timing baseline, Windows runtime, Wine, or equivalent-hardware
-  Windows setup is available here. The Linux timing JSON cannot establish the
-  M3D `<=25%` cross-OS verdict; it is the recorded input for a future
-  controlled comparison on equivalent hardware, power policy, Qt version, and
-  scene definitions.
+- The Windows QEMU run establishes Qt runtime, suite, golden, and offscreen
+  timing results on a 4-vCPU guest. There is no legacy Windows GDI+ timing or
+  pixel baseline, and VM offscreen timing is not equivalent to physical
+  hardware or display pacing. The M3D `<=25%` cross-OS verdict remains open
+  until a controlled GDI+ comparison runs on equivalent hardware, power
+  policy, Qt version, and scene definitions.
 - The checked-in golden references are Linux Qt regression references, not a
   Windows GDI+ baseline. Host fonts resolve the requested `Segoe UI`,
-  `Consolas`, and DejaVu families to `JetBrainsMono Nerd Font`. True
-  cross-renderer parity needs a Windows-produced baseline and controlled fonts.
+  `Consolas`, and DejaVu families to `JetBrainsMono Nerd Font`; the Windows
+  run uses the four-font `fonts-jetbrains/` substitution. True cross-renderer
+  parity still needs Windows GDI+ captures and controlled fonts.
 - Golden scenes cover base-atlas map rendering. Street/terrain close-ups need
   portable asynchronous `MapDetails` extraction; the base atlas is not blocked.
 - Interactive map/search/settings, fullscreen/idle/preview behavior, and
-  packaging remain in M5/M6.
+  packaging remain in M5/M6. The Windows interactive check covers overlay
+  startup, map-open IPC, and clean quit, not full input interaction.
 
 ## Retrospective for later milestones
 

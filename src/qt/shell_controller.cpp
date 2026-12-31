@@ -100,6 +100,12 @@ ShellController::~ShellController() {
     mapWindow_ = nullptr;
     delete settingsWindow_;
     settingsWindow_ = nullptr;
+    // The tray icon and its context menu otherwise outlive the shell windows;
+    // menu animations can then still be active during QApplication teardown.
+    delete tray_;
+    tray_ = nullptr;
+    delete menu_;
+    menu_ = nullptr;
 }
 
 bool ShellController::initialize(const QString& configPath, bool explicitConfig) {
@@ -762,6 +768,7 @@ void ShellController::shutdown() {
     saveNow();
     closeSaver();
     if (tray_) tray_->hide();
+    if (menu_) menu_->hide();
     if (overlay_) overlay_->hide();
     if (mapWindow_) mapWindow_->hide();
     if (settingsWindow_) settingsWindow_->hide();

@@ -260,7 +260,7 @@ if(WIN32)
   endif()
 
   if(NORAD_BUILD_SCREENSHOTS)
-    add_executable(norad_screenshots tests/screenshots.cpp ${NORAD_RESOURCE})
+    add_executable(norad_screenshots tests/screenshots.cpp src/settings.cpp ${NORAD_RESOURCE})
     target_link_libraries(norad_screenshots PRIVATE norad_core)
     target_include_directories(norad_screenshots PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     target_compile_definitions(norad_screenshots PRIVATE UNICODE _UNICODE)
@@ -380,7 +380,7 @@ if(NORAD_BUILD_QT)
 
     if(NORAD_BUILD_TIMING)
       # M3D: explicit timing evidence, deliberately not a timing-sensitive CTest.
-      add_executable(norad_qt_timing tests/qt_timing.cpp)
+      add_executable(norad_qt_timing tests/qt_timing.cpp ${NORAD_RESOURCE})
       target_link_libraries(norad_qt_timing PRIVATE norad_qt_shell)
       target_include_directories(norad_qt_timing PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -393,7 +393,7 @@ if(NORAD_BUILD_QT)
     endif()
 
     if(NORAD_BUILD_TESTS OR NOT WIN32)
-      add_executable(norad_qt_shell_tests tests/qt_shell_tests.cpp)
+      add_executable(norad_qt_shell_tests tests/qt_shell_tests.cpp ${NORAD_RESOURCE})
       target_link_libraries(norad_qt_shell_tests PRIVATE norad_qt_shell)
       target_include_directories(norad_qt_shell_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -423,7 +423,7 @@ if(NORAD_BUILD_QT)
       # M3C: deterministic synthetic scenes with checked-in references. The
       # test only writes references with --regenerate or
       # NORAD_GOLDEN_REGENERATE=1; normal CTest runs are read-only.
-      add_executable(norad_qt_golden_tests tests/qt_golden_tests.cpp)
+      add_executable(norad_qt_golden_tests tests/qt_golden_tests.cpp ${NORAD_RESOURCE})
       target_link_libraries(norad_qt_golden_tests PRIVATE norad_qt_shell)
       target_include_directories(norad_qt_golden_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src

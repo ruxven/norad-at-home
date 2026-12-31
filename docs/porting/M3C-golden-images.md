@@ -22,8 +22,10 @@ connections, read the user's profile, or use the current time. The test forces
 
 `tests/golden/*.png` contains four checked-in references. They were generated
 on the Linux Qt host described below; they are regression references for this
-port, not captures from the Windows GDI+ renderer. A Windows-produced baseline
-is still needed for a true cross-renderer parity claim.
+port, not captures from the Windows GDI+ renderer. A Windows Qt capture lane
+and its font caveats are recorded in [M3E-windows-evidence.md](M3E-windows-evidence.md);
+a Windows GDI+ baseline is still needed for a true cross-renderer parity
+claim.
 
 Both rendered images and references are normalized to `QImage::Format_ARGB32`
 before comparison. The comparator reports raw and adjusted pixel deltas:
@@ -79,6 +81,19 @@ The scenes cover base-atlas map rendering, not street or terrain close-ups.
 Those close-ups require portable asynchronous `MapDetails` extraction. Map
 interaction, search, settings, and screensaver fullscreen/idle/preview behavior
 belong to M5.
+
+## Windows Qt validation
+
+A Windows 10 QEMU guest ran the same test executable with Qt 6.8.3 and the
+four-font `fonts-jetbrains/` directory, which resolves the DejaVu families to
+JetBrainsMono NF. All scenes passed the 2% normalized limit: `overlay`
+0.571265%, `screensaver` 0.441165%, `screensaver-fullmap` 1.01921%, and
+`map-window` 1.88271%. Repeat-before-write and deterministic-rerender checks
+also passed, and the Windows Qt captures were written with exact readback.
+With the combined 16-font directory, `map-window` reached 2.15% normalized and
+failed, so the font environment is part of the recorded result. These are
+Qt-on-Windows renders, not GDI+ captures; details and artifact paths are in
+[M3E-windows-evidence.md](M3E-windows-evidence.md).
 
 ## Validation
 

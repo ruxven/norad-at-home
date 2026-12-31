@@ -10,6 +10,7 @@
 #include <QCommandLineParser>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QEvent>
 #include <QFileInfo>
 #include <QLocalServer>
 #include <QLocalSocket>
@@ -144,44 +145,59 @@ int main(int argc, char** argv) {
     hud::setPaths(&qtPaths);
     hud::setHttpClient(&qtHttp);
 
-    hud::qt::ShellController controller;
-    controller.initialize(configPath, explicitConfig);
+    int code = 0;
+    {
+        hud::qt::ShellController controller;
+        controller.initialize(configPath, explicitConfig);
 
-    QObject::connect(&server, &QLocalServer::newConnection, &app, [&server, &controller] {
-        while (QLocalSocket* connection = server.nextPendingConnection()) {
-            connection->setProperty("noradBuffer", QByteArray());
-            QObject::connect(connection, &QLocalSocket::readyRead, connection, [&controller, connection] {
-                QByteArray buffer = connection->property("noradBuffer").toByteArray();
-                buffer += connection->readAll();
-                for (;;) {
-                    const int newline = buffer.indexOf('\n');
-                    if (newline < 0) break;
-                    const QByteArray line = buffer.left(newline).trimmed();
-                    buffer.remove(0, newline + 1);
-                    if (line.isEmpty()) continue;
-                    const QString command = QString::fromUtf8(line);
-                    if (command == QLatin1String("quit")) {
-                        connection->write("ok\n");
-                        connection->flush();
-                        QTimer::singleShot(0, &controller, [&controller] { controller.quit(); });
-                    } else {
-                        controller.handleCommand(command);
-                        connection->write("ok\n");
-                        connection->flush();
+        QObject::connect(&server, &QLocalServer::newConnection, &controller, [&server, &controller] {
+            while (QLocalSocket* connection = server.nextPendingConnection()) {
+                connection->setProperty("noradBuffer", QByteArray());
+                auto drain = [&controller, connection] {
+                    QByteArray buffer = connection->property("noradBuffer").toByteArray();
+                    buffer += connection->readAll();
+                    for (;;) {
+                        const int newline = buffer.indexOf('\n');
+                        if (newline < 0) break;
+                        const QByteArray line = buffer.left(newline).trimmed();
+                        buffer.remove(0, newline + 1);
+                        if (line.isEmpty()) continue;
+                        const QString command = QString::fromUtf8(line);
+                        if (command == QLatin1String("quit")) {
+                            connection->write("ok\n");
+                            connection->flush();
+                            QTimer::singleShot(0, &controller, [&controller] { controller.quit(); });
+                        } else {
+                            controller.handleCommand(command);
+                            connection->write("ok\n");
+                            connection->flush();
+                        }
                     }
-                }
-                connection->setProperty("noradBuffer", buffer);
-            });
-            QObject::connect(connection, &QLocalSocket::disconnected, connection, &QObject::deleteLater);
-        }
-    });
-    QObject::connect(&app, &QCoreApplication::aboutToQuit, &controller, [&controller] {
-        controller.shutdown();
-    });
+                    connection->setProperty("noradBuffer", buffer);
+                };
+                QObject::connect(connection, &QLocalSocket::readyRead, connection, drain);
+                // Windows named pipes can deliver the request before readyRead is
+                // connected; drain anything already buffered so second-instance
+                // commands are never dropped.
+                if (connection->bytesAvailable() > 0) drain();
+                QObject::connect(connection, &QLocalSocket::disconnected, connection, &QObject::deleteLater);
+            }
+        });
+        QObject::connect(&app, &QCoreApplication::aboutToQuit, &controller, [&controller] {
+            controller.shutdown();
+        });
 
-    controller.start(mapFlag, settingsFlag, startupFlag, marineFlag, satellitesFlag);
-    const int code = app.exec();
-    controller.shutdown();
+        controller.start(mapFlag, settingsFlag, startupFlag, marineFlag, satellitesFlag);
+        code = app.exec();
+        controller.shutdown();
+    }
+    // Deleting the shell widgets unregisters any active style animations.
+    // Qt defers stopping its animation driver through queued metacalls; drain
+    // those before QApplication/thread-static teardown removes Qt's globals.
+    for (int i = 0; i < 4; ++i) {
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
     server.close();
     return code;
 }

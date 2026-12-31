@@ -27,6 +27,7 @@
 #include <QProcessEnvironment>
 #include <QLocale>
 #include <QScreen>
+#include <QStandardPaths>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QThread>
@@ -577,7 +578,12 @@ bool testSingleInstanceIpcAndQuit() {
     seed.margin = 20;
     CHECK(saveConfig(profile.wstring(), seed));
 
-    const QString exe = QStringLiteral(NORAD_QT_EXE_PATH);
+    QString exe = QStringLiteral(NORAD_QT_EXE_PATH);
+    if (!QFile::exists(exe)) {
+        // Cross-builds embed a build-host path; the executable sits beside the test.
+        exe = QCoreApplication::applicationDirPath() +
+              QStringLiteral("/norad-at-home-qt.exe");
+    }
     CHECK(QFile::exists(exe));
 
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
@@ -616,7 +622,9 @@ bool testSingleInstanceIpcAndQuit() {
                                QString::fromLatin1(key);
     CHECK(waitFor([&] { return QFile::exists(socketPath) && first->state() == QProcess::Running; }, 5000));
 #else
-    CHECK(waitFor([&] { return first->state() == QProcess::Running; }, 1500));
+    // QProcess::Running is immediate on Windows; give the first instance time
+    // to acquire the single-instance lock and start its local server.
+    pumpFor(1500);
 #endif
     CHECK(first->state() == QProcess::Running);
 
@@ -671,14 +679,31 @@ bool testQtPathsAndXdgLocations() {
     QApplication::setApplicationName(QStringLiteral("norad-at-home"));
     QApplication::setOrganizationName(QString());
     QtPaths qtPaths;
+#ifdef Q_OS_WIN
+    // Windows QStandardPaths uses AppData locations and intentionally ignores XDG.
+    CHECK(toQString(qtPaths.configDir()) ==
+          QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation));
+    CHECK(toQString(qtPaths.dataDir()) ==
+          QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
+    CHECK(toQString(qtPaths.cacheDir()) ==
+          QStandardPaths::writableLocation(QStandardPaths::CacheLocation));
+    CHECK(!qtPaths.configDir().empty());
+    CHECK(!qtPaths.dataDir().empty());
+    CHECK(!qtPaths.cacheDir().empty());
+#else
     CHECK(toQString(qtPaths.configDir()) ==
           QString::fromStdWString(config.wstring()) + QStringLiteral("/norad-at-home"));
     CHECK(toQString(qtPaths.dataDir()) ==
           QString::fromStdWString(data.wstring()) + QStringLiteral("/norad-at-home"));
     CHECK(toQString(qtPaths.cacheDir()) ==
           QString::fromStdWString(cache.wstring()) + QStringLiteral("/norad-at-home"));
+#endif
     setPaths(&qtPaths);
+#ifdef Q_OS_WIN
+    CHECK(settingsPath(true) == qtPaths.configDir() + L"\\norad-at-home.json");
+#else
     CHECK(settingsPath(true) == qtPaths.configDir() + L"/norad-at-home.json");
+#endif
     setPaths(nullptr);
 
     if (oldConfig.isEmpty()) qunsetenv("XDG_CONFIG_HOME");
@@ -741,6 +766,10 @@ bool testQtHttpClientTransport() {
     };
     const QString base = QStringLiteral("http://127.0.0.1:") + QString::number(port);
     QtHttpClient client;
+    const auto hasHeader = [](const QByteArray& raw, const QByteArray& name,
+                              const QByteArray& value) {
+        return raw.toLower().contains(name.toLower() + ": " + value.toLower() + "\r\n");
+    };
 
     // Plain GET, custom header, user agent.
     handler = [&](const QByteArray&) {
@@ -756,8 +785,8 @@ bool testQtHttpClientTransport() {
     CHECK(response.body == "hello");
     CHECK(response.contentType == L"text/plain; charset=utf-8");
     CHECK(lastRequest.startsWith("GET /plain HTTP/1.1\r\n"));
-    CHECK(lastRequest.contains("X-Test: abc\r\n"));
-    CHECK(lastRequest.contains("User-Agent: norad-test/1.0\r\n"));
+    CHECK(hasHeader(lastRequest, "X-Test", "abc"));
+    CHECK(hasHeader(lastRequest, "User-Agent", "norad-test/1.0"));
 
     // Gzip response is transparently decoded by QNetworkAccessManager.
     const QByteArray rawJson = R"({"ok":true,"message":"hello gzip"})";
@@ -854,7 +883,7 @@ bool testQtHttpClientTransport() {
     response = client.fetch(request);
     CHECK(response.ok() && response.body == "posted");
     CHECK(lastRequest.startsWith("POST /graphql HTTP/1.1\r\n"));
-    CHECK(lastRequest.contains("Digitraffic-User: ZIPFX/NORAD-at-home\r\n"));
+    CHECK(hasHeader(lastRequest, "Digitraffic-User", "ZIPFX/NORAD-at-home"));
     CHECK(postBody == QByteArray(R"({"query":"x"})"));
 
     // Timeout aborts a stalled response quickly.

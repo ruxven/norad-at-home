@@ -869,9 +869,8 @@ void isolateEnvironment() {
     qputenv("LANG", QByteArrayLiteral("C"));
     qputenv("TZ", QByteArrayLiteral("UTC"));
     std::setlocale(LC_ALL, "C");
-    std::timespec ts{};
-    std::timespec_get(&ts, TIME_UTC);
-    (void)ts;
+    const std::time_t now = std::time(nullptr);
+    (void)now;
 #ifdef Q_OS_UNIX
     tzset();
 #endif

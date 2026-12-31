@@ -67,10 +67,14 @@ fix, the same scene ran at roughly 40-41 ms against a 33.333 ms target.
 
 ## What this run does not establish
 
-There is no Windows timing baseline, Windows runtime, Wine, or equivalent
-hardware Windows measurement in this workspace. This Linux JSON therefore
-cannot establish the M3D requirement of no greater than 25% regression against
-Windows. It records the Linux side of a future comparison.
+A Windows 10 QEMU guest later ran the same probe under Qt 6.8.3 offscreen. The
+result is checked in as `M3D-timing-win10.json` and summarized in
+[M3E-windows-evidence.md](M3E-windows-evidence.md). That run also fixed a
+Windows `GetProcessTimes`/`GetThreadTimes` unit conversion bug that had
+reported CPU 1000 times too small. Because the guest is a 4-vCPU VM and no
+legacy GDI+ timing baseline is present, the Linux JSON and Windows Qt JSON
+still cannot establish the M3D requirement of no greater than 25% regression
+against Windows GDI+.
 
 A defensible comparison must run the same schema, scene definitions, Qt
 version, build type, and frame counts on equivalent hardware, with the same

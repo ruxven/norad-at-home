@@ -67,7 +67,7 @@ struct CpuTimes {
 
 #ifdef Q_OS_WIN
 qint64 fileTimeNs(quint64 value) {
-    return qint64(value / 10); // FILETIME is expressed in 100 ns units.
+    return qint64(value) * 100; // FILETIME is expressed in 100 ns units.
 }
 #endif
 
