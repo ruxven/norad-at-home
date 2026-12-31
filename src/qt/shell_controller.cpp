@@ -1060,8 +1060,16 @@ bool ShellController::overlayVisible() const {
 void ShellController::refreshPlaceholderWindows() {
     ensurePlaceholderWindows();
     const QString summary = placeholderSummary();
-    if (mapWindow_) mapWindow_->refreshText(summary);
-    if (settingsWindow_) settingsWindow_->refreshText(summary);
+    if (mapWindow_) {
+        mapWindow_->retranslate(config_);
+        mapWindow_->refreshText(summary);
+    }
+    if (settingsWindow_) {
+        settingsWindow_->retranslate(config_);
+        settingsWindow_->refreshText(summary);
+    }
+    if (saverWindow_)
+        saverWindow_->setWindowTitle(translated(config_, L"Screensaver"));
 }
 
 QString ShellController::placeholderSummary() const {
@@ -1115,10 +1123,17 @@ void ShellController::saveNow() {
 
 void ShellController::refreshTrayMenu() {
     if (!menu_) return;
-    for (int i = 0; i < modeActions_.size(); ++i) {
+    if (mapAction_) mapAction_->setText(translated(config_, L"Map window"));
+    if (settingsAction_) settingsAction_->setText(translated(config_, L"&Settings…"));
+    if (saverAction_) saverAction_->setText(translated(config_, L"Screensaver"));
+    if (modeMenu_) modeMenu_->setTitle(translated(config_, L"Operating mode"));
+    for (int i = 0; i < modeActions_.size() && i < ModeCount; ++i) {
+        modeActions_[i]->setText(translated(config_, modes[i]));
         modeActions_[i]->setChecked(i == int(config_.mode));
     }
-    for (int i = 0; i < cornerActions_.size(); ++i) {
+    if (cornerMenu_) cornerMenu_->setTitle(translated(config_, L"&Corner"));
+    for (int i = 0; i < cornerActions_.size() && i < 4; ++i) {
+        cornerActions_[i]->setText(translated(config_, corners[i]));
         cornerActions_[i]->setChecked(i == config_.corner);
     }
     const bool showWidgetActions = !mapOpen_ && !config_.windowed;
@@ -1128,12 +1143,17 @@ void ShellController::refreshTrayMenu() {
         holdAction_->setVisible(showWidgetActions);
         holdAction_->setText(translated(config_, model_.layout.held ? L"&Resume shuffle" : L"&Hold layout"));
     }
-    if (nextAction_) nextAction_->setVisible(showWidgetActions);
+    if (nextAction_) {
+        nextAction_->setVisible(showWidgetActions);
+        nextAction_->setText(translated(config_, L"&Next reading"));
+    }
     if (hideAction_) {
         const bool hudHidden = saverOpen_ ? saverWasHidden_ : hidden_;
         hideAction_->setVisible(showWidgetActions);
         hideAction_->setText(translated(config_, hudHidden ? L"S&how HUD" : L"H&ide HUD"));
     }
+    if (aboutAction_) aboutAction_->setText(translated(config_, L"&About && credits"));
+    if (quitAction_) quitAction_->setText(translated(config_, L"&Quit"));
     updateTrayTooltip();
 }
 

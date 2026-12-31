@@ -401,7 +401,8 @@ if(NORAD_BUILD_QT)
       target_compile_options(norad_qt_shell_tests PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -finput-charset=UTF-8 -fexec-charset=UTF-8>)
       target_compile_definitions(norad_qt_shell_tests PRIVATE
-        NORAD_QT_EXE_PATH="$<TARGET_FILE:norad_at_home_qt>")
+        NORAD_QT_EXE_PATH="$<TARGET_FILE:norad_at_home_qt>"
+        NORAD_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
       if(WIN32 AND MINGW)
         target_link_options(norad_qt_shell_tests PRIVATE -static)
       endif()

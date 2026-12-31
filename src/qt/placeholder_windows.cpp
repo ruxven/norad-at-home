@@ -36,30 +36,38 @@ MapPlaceholder::MapPlaceholder(QWidget* parent) : PlaceholderDialog(parent) {
 
     auto* buttons = new QHBoxLayout();
     widgetMode_ = new QPushButton(QStringLiteral("Widget mode"), this);
-    auto* settings = new QPushButton(QStringLiteral("Settings…"), this);
-    auto* about = new QPushButton(QStringLiteral("About && credits"), this);
-    auto* closeButton = new QPushButton(QStringLiteral("Close window"), this);
+    settings_ = new QPushButton(QStringLiteral("Settings…"), this);
+    about_ = new QPushButton(QStringLiteral("About && credits"), this);
+    closeButton_ = new QPushButton(QStringLiteral("Close window"), this);
     buttons->addWidget(widgetMode_);
-    buttons->addWidget(settings);
-    buttons->addWidget(about);
+    buttons->addWidget(settings_);
+    buttons->addWidget(about_);
     buttons->addStretch(1);
-    buttons->addWidget(closeButton);
+    buttons->addWidget(closeButton_);
     layout->addLayout(buttons);
 
     connect(widgetMode_, &QPushButton::clicked, this, [this] {
         if (onWidgetMode) onWidgetMode();
     });
-    connect(settings, &QPushButton::clicked, this, [this] {
+    connect(settings_, &QPushButton::clicked, this, [this] {
         if (onOpenSettings) onOpenSettings();
     });
-    connect(about, &QPushButton::clicked, this, [this] {
+    connect(about_, &QPushButton::clicked, this, [this] {
         if (onOpenAbout) onOpenAbout();
     });
-    connect(closeButton, &QPushButton::clicked, this, [this] { QDialog::close(); });
+    connect(closeButton_, &QPushButton::clicked, this, [this] { QDialog::close(); });
 }
 
 void MapPlaceholder::refreshText(const QString& summary) {
     summary_->setText(summary);
+}
+
+void MapPlaceholder::retranslate(const Config& config) {
+    setWindowTitle(QStringLiteral("NORAD@home — ") + translated(config, L"Map window"));
+    if (widgetMode_) widgetMode_->setText(translated(config, L"Widget mode"));
+    if (settings_) settings_->setText(translated(config, L"&Settings…"));
+    if (about_) about_->setText(translated(config, L"&About && credits"));
+    if (closeButton_) closeButton_->setText(translated(config, L"Close window"));
 }
 
 SettingsPlaceholder::SettingsPlaceholder(QWidget* parent) : PlaceholderDialog(parent) {
@@ -67,12 +75,12 @@ SettingsPlaceholder::SettingsPlaceholder(QWidget* parent) : PlaceholderDialog(pa
     resize(560, 260);
 
     auto* layout = new QVBoxLayout(this);
-    auto* title = new QLabel(QStringLiteral("Settings"), this);
-    QFont titleFont = title->font();
+    title_ = new QLabel(QStringLiteral("Settings"), this);
+    QFont titleFont = title_->font();
     titleFont.setBold(true);
     titleFont.setPointSizeF(titleFont.pointSizeF() + 2.0);
-    title->setFont(titleFont);
-    layout->addWidget(title);
+    title_->setFont(titleFont);
+    layout->addWidget(title_);
 
     auto* note = new QLabel(
         QStringLiteral("Qt shell placeholder. Live system readings and feeds are active;\n"
@@ -89,31 +97,41 @@ SettingsPlaceholder::SettingsPlaceholder(QWidget* parent) : PlaceholderDialog(pa
     layout->addStretch(1);
 
     auto* buttons = new QHBoxLayout();
-    auto* hud = new QPushButton(QStringLiteral("Show HUD"), this);
-    auto* map = new QPushButton(QStringLiteral("Open map window"), this);
-    auto* about = new QPushButton(QStringLiteral("About && credits"), this);
-    auto* closeButton = new QPushButton(QStringLiteral("Close"), this);
-    buttons->addWidget(hud);
-    buttons->addWidget(map);
-    buttons->addWidget(about);
+    hud_ = new QPushButton(QStringLiteral("Show HUD"), this);
+    map_ = new QPushButton(QStringLiteral("Open map window"), this);
+    about_ = new QPushButton(QStringLiteral("About && credits"), this);
+    closeButton_ = new QPushButton(QStringLiteral("Close"), this);
+    buttons->addWidget(hud_);
+    buttons->addWidget(map_);
+    buttons->addWidget(about_);
     buttons->addStretch(1);
-    buttons->addWidget(closeButton);
+    buttons->addWidget(closeButton_);
     layout->addLayout(buttons);
 
-    connect(hud, &QPushButton::clicked, this, [this] {
+    connect(hud_, &QPushButton::clicked, this, [this] {
         if (onShowHud) onShowHud();
     });
-    connect(map, &QPushButton::clicked, this, [this] {
+    connect(map_, &QPushButton::clicked, this, [this] {
         if (onOpenMap) onOpenMap();
     });
-    connect(about, &QPushButton::clicked, this, [this] {
+    connect(about_, &QPushButton::clicked, this, [this] {
         if (onOpenAbout) onOpenAbout();
     });
-    connect(closeButton, &QPushButton::clicked, this, [this] { QDialog::close(); });
+    connect(closeButton_, &QPushButton::clicked, this, [this] { QDialog::close(); });
 }
 
 void SettingsPlaceholder::refreshText(const QString& summary) {
     summary_->setText(summary);
+}
+
+void SettingsPlaceholder::retranslate(const Config& config) {
+    const QString settings = translated(config, L"Settings");
+    setWindowTitle(QStringLiteral("NORAD@home — ") + settings);
+    if (title_) title_->setText(settings);
+    if (hud_) hud_->setText(translated(config, L"S&how HUD"));
+    if (map_) map_->setText(translated(config, L"Map window"));
+    if (about_) about_->setText(translated(config, L"&About && credits"));
+    if (closeButton_) closeButton_->setText(translated(config, L"Close window"));
 }
 
 } // namespace hud::qt

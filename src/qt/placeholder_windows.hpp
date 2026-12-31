@@ -6,6 +6,10 @@
 class QLabel;
 class QPushButton;
 
+namespace hud {
+struct Config;
+}
+
 namespace hud::qt {
 
 class MapCanvas;
@@ -35,12 +39,16 @@ public:
     std::function<void()> onOpenAbout;
 
     void refreshText(const QString& summary);
+    void retranslate(const Config& config);
     MapCanvas* mapCanvas() const { return canvas_; }
 
 private:
     MapCanvas* canvas_ = nullptr;
     QLabel* summary_ = nullptr;
     QPushButton* widgetMode_ = nullptr;
+    QPushButton* settings_ = nullptr;
+    QPushButton* about_ = nullptr;
+    QPushButton* closeButton_ = nullptr;
 };
 
 class SettingsPlaceholder : public PlaceholderDialog {
@@ -52,9 +60,15 @@ public:
     std::function<void()> onOpenAbout;
 
     void refreshText(const QString& summary);
+    void retranslate(const Config& config);
 
 private:
+    QLabel* title_ = nullptr;
     QLabel* summary_ = nullptr;
+    QPushButton* hud_ = nullptr;
+    QPushButton* map_ = nullptr;
+    QPushButton* about_ = nullptr;
+    QPushButton* closeButton_ = nullptr;
 };
 
 } // namespace hud::qt

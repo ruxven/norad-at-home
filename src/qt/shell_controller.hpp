@@ -64,6 +64,9 @@ public:
     void nextReading();
     void setMode(int index);
     void setCorner(int corner);
+    // Settings edit contract (M5): mutate config()/screenSaver through the
+    // dialog model, then call change() to persist with the legacy debounce and
+    // refresh placement, map/saver views, tray text and visible windows live.
     void change();
     void placeOverlay();
     void updateModel(bool record, bool next);

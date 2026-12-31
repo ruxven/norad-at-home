@@ -12,6 +12,7 @@
 #include "qt/qt_paths.hpp"
 #include "platform/platform.hpp"
 #include "instruments.hpp"
+#include "json_util.hpp"
 
 #include <QAction>
 #include <QApplication>
@@ -26,8 +27,10 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QLocale>
+#include <QPushButton>
 #include <QScreen>
 #include <QStandardPaths>
+#include <QSystemTrayIcon>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QThread>
@@ -224,6 +227,68 @@ bool saverImageHasContent(const SaverImage& image) {
 
 int threadObjectCount(const ShellController& controller) {
     return controller.findChildren<QThread*>().size();
+}
+
+bool sameDisplayOptions(const DisplayOptions& a, const DisplayOptions& b) {
+    return a.skin == b.skin && a.color == b.color &&
+           a.brightness == b.brightness && a.scale == b.scale &&
+           a.switchSeconds == b.switchSeconds && a.shuffle == b.shuffle &&
+           a.animate == b.animate && a.fullMap == b.fullMap &&
+           a.monitor == b.monitor && a.mapHighlights == b.mapHighlights;
+}
+
+bool samePersistentConfig(const Config& a, const Config& b) {
+    if (!sameDisplayOptions(a, b) || !sameDisplayOptions(a.screenSaver, b.screenSaver))
+        return false;
+    if (a.mask != b.mask || a.enabled != b.enabled || a.locks != b.locks)
+        return false;
+    if (a.graph != b.graph || a.meter != b.meter || a.launches != b.launches ||
+        a.nowPlaying != b.nowPlaying || a.publicIp != b.publicIp)
+        return false;
+    if (a.language != b.language || a.mode != b.mode ||
+        a.tones != b.tones || a.priority != b.priority ||
+        a.useUtc != b.useUtc || a.alertsOnly != b.alertsOnly ||
+        a.radioModes != b.radioModes || a.radioBands != b.radioBands)
+        return false;
+    if (a.corner != b.corner || a.margin != b.margin ||
+        a.columns != b.columns || a.rows != b.rows ||
+        a.fahrenheit != b.fahrenheit || a.windowed != b.windowed ||
+        a.windowMaximized != b.windowMaximized ||
+        a.windowWidth != b.windowWidth || a.windowHeight != b.windowHeight ||
+        a.windowDensity != b.windowDensity ||
+        a.topography != b.topography || a.waterways != b.waterways ||
+        a.windowMinutes != b.windowMinutes ||
+        a.windowDisplay != b.windowDisplay ||
+        a.windowLeft != b.windowLeft || a.windowTop != b.windowTop ||
+        a.windowGroups != b.windowGroups)
+        return false;
+    if (a.spaceXOnly != b.spaceXOnly ||
+        a.hideEmptyLaunches != b.hideEmptyLaunches ||
+        a.launchRadius != b.launchRadius ||
+        a.hideStarlink != b.hideStarlink || a.hideNorad != b.hideNorad ||
+        a.aircraftMap != b.aircraftMap ||
+        a.governmentAircraftOnly != b.governmentAircraftOnly ||
+        a.satelliteMap != b.satelliteMap || a.marineMap != b.marineMap ||
+        a.hideStationary != b.hideStationary)
+        return false;
+    return a.place.name == b.place.name && a.place.region == b.place.region &&
+           std::abs(a.place.lat - b.place.lat) < 1e-9 &&
+           std::abs(a.place.lon - b.place.lon) < 1e-9;
+}
+
+QAction* findMenuAction(QMenu* menu, const QString& text) {
+    if (!menu) return nullptr;
+    for (QAction* action : menu->actions()) {
+        if (action->text() == text) return action;
+    }
+    return nullptr;
+}
+
+bool hasButtonText(const QWidget* window, const QString& text) {
+    for (QPushButton* button : window->findChildren<QPushButton*>()) {
+        if (button->text() == text) return true;
+    }
+    return false;
 }
 
 Config offlineSaverConfig() {
@@ -461,6 +526,370 @@ bool testOverlayPlacementAndConfigRoundTrip() {
     controller.closeMap();
     CHECK(!controller.mapOpen());
     controller.shutdown();
+
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    return true;
+}
+
+bool testLegacyProfileRoundTripThroughQtController() {
+    const auto fixture = std::filesystem::path(NORAD_TEST_FIXTURE_DIR) / "legacy-profile.json";
+    const auto root = tempRoot("m5a-legacy");
+    const auto profile = root / "norad-at-home.json";
+    const auto legacy = root / "EvangelionHUD.json";
+    std::error_code ec;
+    CHECK(std::filesystem::is_regular_file(fixture));
+    CHECK(std::filesystem::copy_file(fixture, legacy,
+                                     std::filesystem::copy_options::overwrite_existing, ec) &&
+          !ec);
+
+    ShellController controller;
+    CHECK(controller.initialize(QString::fromStdWString(profile.wstring()), true));
+    CHECK(std::filesystem::is_regular_file(profile));
+
+    const Config loaded = controller.config();
+    CHECK(loaded.skin == Skin::Evangelion);
+    CHECK(loaded.color == 728109);
+    CHECK(loaded.brightness == 83);
+    CHECK(loaded.scale == 110 && loaded.switchSeconds == 45);
+    CHECK(loaded.monitor == L"display-main");
+    CHECK(!loaded.shuffle && loaded.animate && loaded.fullMap && loaded.mapHighlights == 12);
+    CHECK(loaded.screenSaver.skin == Skin::Quasar);
+    CHECK(loaded.screenSaver.color == 1193046);
+    CHECK(loaded.screenSaver.brightness == 64 && loaded.screenSaver.scale == 175);
+    CHECK(loaded.screenSaver.switchSeconds == 120);
+    CHECK(loaded.screenSaver.monitor == L"display-wall");
+    CHECK(loaded.screenSaver.shuffle && !loaded.screenSaver.animate &&
+          !loaded.screenSaver.fullMap && loaded.screenSaver.mapHighlights == 5);
+    CHECK(loaded.language == Language::German);
+    CHECK(loaded.mask == (((1u << Count) - 1u) ^ bit(Battery)));
+    CHECK(!loaded.on(Battery) && loaded.on(Cpu) && loaded.on(Weather) && loaded.on(Adapter));
+    CHECK(loaded.mode == TrafficMode);
+    CHECK(loaded.tones && !loaded.priority && loaded.useUtc && loaded.alertsOnly);
+    CHECK(loaded.radioModes == 5 && loaded.radioBands == 2);
+    CHECK(loaded.corner == 2 && loaded.margin == 35 &&
+          loaded.columns == 3 && loaded.rows == 2);
+    CHECK(!loaded.windowed && loaded.windowMaximized);
+    CHECK(loaded.windowDensity == 128 && loaded.windowMinutes == 720);
+    CHECK(loaded.windowDisplay == L"DP-2");
+    CHECK(loaded.windowLeft == -320 && loaded.windowTop == 48);
+    CHECK(loaded.windowWidth == 1600 && loaded.windowHeight == 900);
+    const unsigned expectedGroups = (1u << TrafficMode) | (1u << EnvironmentMode) |
+                                    (1u << TimeMode) | (1u << InfrastructureMode);
+    CHECK(loaded.windowGroups == expectedGroups);
+    CHECK(!loaded.graph && loaded.meter && loaded.launches && !loaded.nowPlaying);
+    CHECK(loaded.publicIp);
+    CHECK(loaded.spaceXOnly && !loaded.hideEmptyLaunches && loaded.launchRadius == 750);
+    CHECK(!loaded.fahrenheit);
+    CHECK(!loaded.topography && loaded.waterways);
+    CHECK(!loaded.hideStarlink && loaded.hideNorad);
+    CHECK(loaded.aircraftMap && loaded.governmentAircraftOnly && loaded.satelliteMap);
+    CHECK(!loaded.marineMap && loaded.hideStationary);
+    CHECK(loaded.place.name == L"Reykjavik" && loaded.place.region == L", IS");
+    CHECK(std::abs(loaded.place.lat - 64.1466) < 1e-9);
+    CHECK(std::abs(loaded.place.lon + 21.9426) < 1e-9);
+    // Old channel keys and lock aliases must land on the canonical readings.
+    CHECK(loaded.on(Zulu) && loaded.on(Road) && loaded.on(Rail) && loaded.on(RoadCameras));
+    CHECK(loaded.on(Moon) && !loaded.on(Repeater));
+    CHECK(loaded.locks[Cpu] && loaded.locks[Weather] &&
+          loaded.locks[Road] && loaded.locks[Rail] && loaded.locks[Moon]);
+    CHECK(!loaded.locks[Ram]);
+    const Config view = loaded.saverView();
+    CHECK(view.skin == Skin::Quasar && view.brightness == 64 &&
+          view.scale == 175 && view.monitor == L"display-wall");
+    CHECK(view.place.name == loaded.place.name && view.mask == loaded.mask &&
+          view.enabled == loaded.enabled);
+
+    controller.requestSave();
+    controller.saveNow();
+    Config saved;
+    CHECK(loadConfig(profile.wstring(), saved));
+    CHECK(samePersistentConfig(loaded, saved));
+
+    json::Json savedJson;
+    CHECK(json::loadObject(profile.wstring(), savedJson));
+    CHECK(savedJson.is<picojson::object>());
+    const auto& obj = savedJson.get<picojson::object>();
+    for (const char* key : {
+             "skin", "primaryBGR", "useSkinPrimary", "brightness", "scale",
+             "switchSeconds", "monitor", "shuffle", "animate", "fullMap",
+             "mapHighlights", "screenSaver", "language", "readings", "readingCount",
+             "corner", "margin", "columns", "rows", "windowed", "windowMaximized",
+             "windowDensity", "windowMinutes", "windowDisplay", "windowLeft",
+             "windowTop", "windowGroups", "windowWidth", "windowHeight", "nowPlaying",
+             "launches", "spaceXOnly", "hideEmptyLaunches", "launchRadius", "graph",
+             "meter", "fahrenheit", "publicIp", "name", "latitude", "longitude",
+             "region", "hideStarlink", "hideNorad", "aircraftMap",
+             "governmentAircraftOnly", "satelliteMap", "marineMap", "hideStationary",
+             "alertsOnly", "topography", "waterways", "eventPriority",
+             "instrumentTones", "useUtc", "operationMode", "radioModes", "radioBands",
+             "instruments", "lockedReadings", "explicitReadings"}) {
+        CHECK(obj.count(key) == 1);
+    }
+    const auto& saverObj = obj.at("screenSaver").get<picojson::object>();
+    for (const char* key : {
+             "skin", "primaryBGR", "useSkinPrimary", "brightness", "scale",
+             "switchSeconds", "monitor", "shuffle", "animate", "fullMap",
+             "mapHighlights"}) {
+        CHECK(saverObj.count(key) == 1);
+    }
+    const auto& instruments = obj.at("instruments").get<picojson::object>();
+    for (const auto& spec : channels)
+        CHECK(instruments.count(json::utf8(spec.name)) == 1);
+    CHECK(instruments.count("24-hour clock") == 1 && instruments.count("UTC clock") == 0);
+    CHECK(instruments.count("Trains") == 1 && instruments.count("Passenger trains") == 0);
+    CHECK(instruments.count("Highway incidents") == 1 && instruments.count("Highway traffic") == 0);
+    CHECK(instruments.count("Traffic cams") == 1 && instruments.count("Road cameras") == 0);
+    const auto& locks = obj.at("lockedReadings").get<picojson::object>();
+    CHECK(locks.count("CPU load") == 1 && locks.count("Weather") == 1);
+    CHECK(locks.count("Highway incidents") == 1 && locks.count("Trains") == 1);
+    CHECK(locks.count("Moon") == 1 && locks.count("Highway traffic") == 0);
+
+    ShellController restarted;
+    CHECK(restarted.initialize(QString::fromStdWString(profile.wstring()), true));
+    CHECK(samePersistentConfig(loaded, restarted.config()));
+    restarted.shutdown();
+    controller.shutdown();
+
+    std::filesystem::remove_all(root, ec);
+    return true;
+}
+
+bool testSettingsLiveApplyAndPersistenceContract() {
+    const auto root = tempRoot("m5a-live");
+    const auto profile = root / "profile.json";
+    Config seed;
+    seed.windowed = false;
+    seed.corner = 0;
+    seed.margin = 10;
+    seed.scale = 100;
+    seed.columns = 2;
+    seed.rows = 2;
+    seed.animate = false;
+    seed.fullMap = false;
+    seed.language = Language::English;
+    seed.setAllReadings(false);
+    seed.setReading(Cpu, true);
+    seed.setReading(Clock, true);
+    CHECK(saveConfig(profile.wstring(), seed));
+
+    ShellController controller;
+    CHECK(controller.initialize(QString::fromStdWString(profile.wstring()), true));
+    controller.start(false, false, false, false, false);
+    CHECK(!controller.mapOpen());
+    CHECK(!controller.hidden());
+    CHECK(controller.overlayVisible());
+
+    const Rect work = screenWork();
+    CHECK(work.right > work.left && work.bottom > work.top);
+    auto overlayAtConfiguredAnchor = [&]() -> bool {
+        const int width = controller.overlay()->width();
+        const int height = controller.overlay()->height();
+        if (width <= 0 || height <= 0) return false;
+        const Rect dest = anchor(work, width, height, controller.config().corner,
+                                 controller.config().margin);
+        return controller.overlay()->x() == dest.left &&
+               controller.overlay()->y() == dest.top;
+    };
+    CHECK(overlayAtConfiguredAnchor());
+
+    // change() schedules the same debounced save as the legacy settings dialog.
+    controller.config().corner = 1;
+    controller.change();
+    CHECK(controller.config().corner == 1);
+    CHECK(overlayAtConfiguredAnchor());
+    Config onDisk;
+    CHECK(loadConfig(profile.wstring(), onDisk) && onDisk.corner == seed.corner);
+    CHECK(waitFor([&] {
+        Config current;
+        return loadConfig(profile.wstring(), current) && current.corner == 1;
+    }, 2000));
+
+    // Readings page: mode, toggles, locks, priority, sound and units.
+    controller.setMode(int(SpaceMode));
+    CHECK(controller.config().mode == SpaceMode);
+    auto& cfg = controller.config();
+    cfg.setAllReadings(false);
+    cfg.setReading(Cpu, true);
+    cfg.setReading(Clock, true);
+    cfg.setReading(Moon, true);
+    CHECK(cfg.toggleLock(Cpu, 4, 2));
+    cfg.priority = false;
+    cfg.tones = true;
+    cfg.useUtc = true;
+    cfg.alertsOnly = true;
+    cfg.fahrenheit = false;
+    cfg.radioModes = 6;
+    cfg.radioBands = 3;
+    cfg.place = {L"Oslo", 59.9139, 10.7522, L", NO"};
+    controller.change();
+    CHECK(controller.config().locks[Cpu]);
+    CHECK(!controller.config().priority && controller.config().tones);
+    CHECK(controller.config().useUtc && controller.config().alertsOnly);
+    CHECK(!controller.config().fahrenheit);
+    CHECK(controller.config().radioModes == 6 && controller.config().radioBands == 3);
+    CHECK(controller.config().place.name == L"Oslo");
+
+    // Widget page: display, placement, grid and layer-independent fields.
+    cfg.skin = Skin::Polar;
+    cfg.color = cfg.skinPrimary();
+    cfg.brightness = 71;
+    cfg.scale = 110;
+    cfg.switchSeconds = 45;
+    cfg.shuffle = true;
+    cfg.animate = true;
+    cfg.fullMap = true;
+    cfg.mapHighlights = 9;
+    cfg.monitor = L"display-main";
+    cfg.corner = 2;
+    cfg.margin = 25;
+    cfg.columns = 2;
+    cfg.rows = 2;
+    cfg.windowDensity = 96;
+    cfg.windowMinutes = 360;
+    cfg.topography = false;
+    cfg.waterways = false;
+    cfg.windowDisplay = L"DP-2";
+    cfg.windowLeft = -120;
+    cfg.windowTop = 44;
+    cfg.windowWidth = 1280;
+    cfg.windowHeight = 720;
+    cfg.windowMaximized = true;
+    cfg.windowGroups = (1u << TrafficMode) | (1u << EnvironmentMode);
+    controller.change();
+    CHECK(controller.config().skin == Skin::Polar);
+    CHECK(controller.config().brightness == 71 && controller.config().scale == 110);
+    CHECK(controller.config().switchSeconds == 45 && controller.config().shuffle);
+    CHECK(controller.config().fullMap && controller.config().mapHighlights == 9);
+    CHECK(controller.config().monitor == L"display-main");
+    CHECK(controller.config().corner == 2 && controller.config().margin == 25);
+    CHECK(controller.config().columns == 2 && controller.config().rows == 2);
+    CHECK(controller.config().windowDensity == 96 && controller.config().windowMinutes == 360);
+    CHECK(!controller.config().topography && !controller.config().waterways);
+    CHECK(controller.config().windowWidth == 1280 &&
+          controller.config().windowHeight == 720);
+    CHECK(overlayAtConfiguredAnchor());
+
+    // Screen Saver page edits stay isolated from the desktop widget config.
+    const Config desktopBefore = controller.config();
+    cfg.screenSaver.skin = Skin::Default;
+    cfg.screenSaver.color = cfg.screenSaver.skinPrimary();
+    cfg.screenSaver.brightness = 55;
+    cfg.screenSaver.scale = 100;
+    cfg.screenSaver.switchSeconds = 60;
+    cfg.screenSaver.monitor = L"display-wall";
+    cfg.screenSaver.shuffle = true;
+    cfg.screenSaver.animate = false;
+    cfg.screenSaver.fullMap = true;
+    cfg.screenSaver.mapHighlights = 4;
+    controller.change();
+    CHECK(sameDisplayOptions(static_cast<const DisplayOptions&>(controller.config()),
+                             static_cast<const DisplayOptions&>(desktopBefore)));
+    const Config saverView = controller.config().saverView();
+    CHECK(saverView.skin == Skin::Default && saverView.brightness == 55 &&
+          saverView.scale == 100 && saverView.switchSeconds == 60 &&
+          saverView.monitor == L"display-wall" && saverView.shuffle &&
+          !saverView.animate && saverView.fullMap && saverView.mapHighlights == 4);
+    CHECK(saverView.place.name == controller.config().place.name);
+    CHECK(saverView.mask == controller.config().mask &&
+          saverView.enabled == controller.config().enabled);
+
+    // Widget <-> map-window transition keeps the same change() contract.
+    cfg.windowed = true;
+    controller.change();
+    CHECK(controller.config().windowed);
+    CHECK(controller.mapOpen());
+    CHECK(controller.mapWindow() && controller.mapWindow()->isVisible());
+    CHECK(!controller.overlayVisible());
+    controller.openSettings();
+    CHECK(controller.settingsWindow() && controller.settingsWindow()->isVisible());
+
+    // Language switch retranslates tray and all visible windows in place.
+    cfg.language = Language::Japanese;
+    controller.change();
+    const Config& jp = controller.config();
+    CHECK(jp.language == Language::Japanese);
+    auto* menu = controller.trayMenu();
+    const QString mapText = translated(jp, L"Map window");
+    CHECK(mapText != QStringLiteral("Map window"));
+    CHECK(findMenuAction(menu, mapText) != nullptr);
+    CHECK(findMenuAction(menu, QStringLiteral("Map window")) == nullptr);
+    CHECK(findMenuAction(menu, translated(jp, L"&Settings…")) != nullptr);
+    CHECK(findMenuAction(menu, translated(jp, L"Screensaver")) != nullptr);
+    CHECK(findMenuAction(menu, translated(jp, L"&Hold layout")) != nullptr);
+    CHECK(findMenuAction(menu, translated(jp, L"&Next reading")) != nullptr);
+    CHECK(findMenuAction(menu, translated(jp, L"H&ide HUD")) != nullptr);
+    CHECK(findMenuAction(menu, translated(jp, L"&About && credits")) != nullptr);
+    CHECK(findMenuAction(menu, translated(jp, L"&Quit")) != nullptr);
+    QAction* modeMenuAction = findMenuAction(menu, translated(jp, L"Operating mode"));
+    CHECK(modeMenuAction && modeMenuAction->menu());
+    if (modeMenuAction && modeMenuAction->menu()) {
+        for (int i = 0; i < ModeCount; ++i)
+            CHECK(findMenuAction(modeMenuAction->menu(), translated(jp, modes[i])) != nullptr);
+    }
+    QAction* cornerMenuAction = findMenuAction(menu, translated(jp, L"&Corner"));
+    CHECK(cornerMenuAction && cornerMenuAction->menu());
+    if (cornerMenuAction && cornerMenuAction->menu()) {
+        for (int i = 0; i < 4; ++i)
+            CHECK(findMenuAction(cornerMenuAction->menu(), translated(jp, corners[i])) != nullptr);
+    }
+    CHECK(controller.tray() != nullptr);
+    CHECK(controller.tray()->toolTip() ==
+          translated(jp, L"NORAD@home  ·  Right-click for Settings"));
+    CHECK(controller.mapWindow()->windowTitle().contains(mapText));
+    CHECK(hasButtonText(controller.mapWindow(), translated(jp, L"Widget mode")));
+    CHECK(hasButtonText(controller.mapWindow(), translated(jp, L"&Settings…")));
+    CHECK(hasButtonText(controller.mapWindow(), translated(jp, L"Close window")));
+    CHECK(controller.settingsWindow()->windowTitle().contains(
+        translated(jp, L"Settings")));
+    CHECK(hasButtonText(controller.settingsWindow(), translated(jp, L"S&how HUD")));
+    CHECK(hasButtonText(controller.settingsWindow(), translated(jp, L"Map window")));
+    CHECK(hasButtonText(controller.settingsWindow(), translated(jp, L"Close window")));
+    CHECK(controller.saverWindow()->windowTitle() ==
+          translated(jp, L"Screensaver"));
+
+    cfg.windowed = false;
+    controller.change();
+    CHECK(!controller.config().windowed);
+    CHECK(!controller.mapOpen());
+    CHECK(controller.overlayVisible());
+
+    // Screen saver display edits apply live through saverView() without
+    // changing the normal desktop display options.
+    controller.openScreensaverPlaceholder();
+    CHECK(controller.saverOpen());
+    CHECK(waitFor([&] { return controller.saverWidget()->hasFrame(); }, 10000));
+    controller.config().screenSaver.brightness = 42;
+    controller.change();
+    CHECK(controller.config().brightness == 71);
+    CHECK(controller.config().saverView().brightness == 42);
+    controller.closeSaver();
+    CHECK(!controller.saverOpen());
+    CHECK(!controller.hidden());
+    CHECK(controller.overlayVisible());
+
+    // Final debounced save persists every edited category across restart.
+    CHECK(waitFor([&] {
+        Config current;
+        return loadConfig(profile.wstring(), current) &&
+               current.language == Language::Japanese &&
+               current.screenSaver.brightness == 42 &&
+               current.locks[Cpu] && current.skin == Skin::Polar;
+    }, 2000));
+    controller.saveNow();
+    Config persisted;
+    CHECK(loadConfig(profile.wstring(), persisted));
+    const Config beforeRestart = controller.config();
+    CHECK(samePersistentConfig(beforeRestart, persisted));
+    controller.shutdown();
+
+    ShellController restarted;
+    CHECK(restarted.initialize(QString::fromStdWString(profile.wstring()), true));
+    CHECK(samePersistentConfig(beforeRestart, restarted.config()));
+    CHECK(restarted.config().language == Language::Japanese);
+    CHECK(restarted.config().screenSaver.brightness == 42);
+    CHECK(restarted.config().locks[Cpu]);
+    restarted.shutdown();
 
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
@@ -1903,6 +2332,10 @@ int main() {
     struct Case { const char* name; bool (*run)(); };
     const Case cases[] = {
         {"overlay_placement_and_config", testOverlayPlacementAndConfigRoundTrip},
+        {"legacy_profile_round_trip_qt_contract",
+         testLegacyProfileRoundTripThroughQtController},
+        {"settings_live_apply_and_persistence_contract",
+         testSettingsLiveApplyAndPersistenceContract},
         {"map_canvas_persistent_render_and_config", testMapCanvasPersistentRenderAndConfig},
         {"parent_directories_on_save", testParentDirectoriesCreatedOnSave},
         {"single_instance_ipc_and_quit", testSingleInstanceIpcAndQuit},
