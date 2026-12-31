@@ -322,7 +322,8 @@ if(NORAD_BUILD_QT)
     set(NORAD_QT_SHELL_LIB_SOURCES
       src/qt/map_canvas.cpp
       src/qt/overlay_widget.cpp
-      src/qt/placeholder_windows.cpp
+      src/qt/map_window.cpp
+      src/qt/map_window.hpp
       src/qt/qt_http_client.cpp
       src/qt/qt_paths.cpp
       src/qt/saver_window.cpp

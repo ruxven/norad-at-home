@@ -1,7 +1,7 @@
 #include "shell_controller.hpp"
 #include "map_canvas.hpp"
 #include "overlay_widget.hpp"
-#include "placeholder_windows.hpp"
+#include "map_window.hpp"
 #include "settings_dialog.hpp"
 #include "qt_util.hpp"
 #include "saver_window.hpp"
@@ -165,7 +165,6 @@ bool ShellController::initialize(const QString& configPath, bool explicitConfig)
     tickTimer_->setInterval(1000);
     connect(tickTimer_, &QTimer::timeout, this, [this] {
         updateModel(true, false);
-        if (mapOpen_ && !saverOpen_) refreshPlaceholderWindows();
     });
 
     saveTimer_ = new QTimer(this);
@@ -254,11 +253,23 @@ void ShellController::buildTray() {
 
 void ShellController::ensurePlaceholderWindows() {
     if (!mapWindow_) {
-        mapWindow_ = new MapPlaceholder();
-        mapWindow_->setOnClose([this] { closeMap(); });
-        mapWindow_->onWidgetMode = [this] { toggleWidgetMode(); };
-        mapWindow_->onOpenSettings = [this] { openSettings(); };
-        mapWindow_->onOpenAbout = [this] { openAbout(); };
+        MapWindow::Callbacks callbacks;
+        callbacks.changed = [this] { change(); };
+        callbacks.saveWindow = [this] { requestSave(); };
+        callbacks.close = [this] { closeMap(); };
+        callbacks.widgetMode = [this] { toggleWidgetMode(); };
+        callbacks.openSettings = [this] { openSettings(); };
+        callbacks.openSaver = [this] { openScreensaverPlaceholder(); };
+        callbacks.quit = [this] { quit(); };
+        callbacks.recenter = [this] { recenterMap(); };
+        callbacks.zoom = [this](double steps) { zoomMap(steps); };
+        callbacks.panBy = [this](double east, double north) { panMapBy(east, north); };
+        callbacks.select = [this](const MapKey& key) { selectMap(key); };
+        callbacks.focusRequested = [this](Metric metric, bool toggle) {
+            mapFocusRequested(metric, toggle);
+        };
+        callbacks.setMode = [this](int index) { setMode(index); };
+        mapWindow_ = new MapWindow(config_, std::move(callbacks));
         if (mapWindow_->mapCanvas()) {
             mapWindow_->mapCanvas()->setOnResize([this] {
                 if (mapOpen_) updateMap();
@@ -404,7 +415,17 @@ Config ShellController::mapConfig() {
         mapSelection_.home = config_.place;
         mapSelection_.density = config_.windowDensity;
         mapSelection_.minutes = config_.windowMinutes;
+        mapAlertFilter_ = config_.alertsOnly;
         mapSelectionValid_ = true;
+    }
+    MapCanvas* canvas = mapWindow_ ? mapWindow_->mapCanvas() : nullptr;
+    // Mirror legacy MapWindow::refresh() selection/focus invalidation.
+    if (mapAlertFilter_ != config_.alertsOnly) {
+        mapAlertFilter_ = config_.alertsOnly;
+        if (canvas && canvas->selection().type != Parks &&
+            canvas->selection().type != Count) {
+            canvas->setSelection(hud::MapKey{});
+        }
     }
     // The map window follows the configured home location, but a feed/config
     // edit must not silently keep an old panned origin or disabled focus.
@@ -415,18 +436,26 @@ Config ShellController::mapConfig() {
         mapSelection_.location = {};
         mapSelection_.newsTown = {};
         mapSelection_.radius = ManualMap::homeRadius;
+        if (canvas) canvas->setSelection(hud::MapKey{});
     }
     if (mapSelection_.focus != Count &&
         (!mapSelectionSupports(mapSelection_.focus) ||
          !config_.readingOn(mapSelection_.focus))) {
         mapSelection_.focus = Count;
     }
+    if (canvas) {
+        const MapKey& selected = canvas->selection();
+        if (selected.type != Count &&
+            (!config_.readingOn(selected.type) ||
+             (mapSelection_.focus != Count && selected.type != mapSelection_.focus))) {
+            canvas->setSelection(hud::MapKey{});
+        }
+    }
     MapSelectionState state = mapSelection_;
     state.window = true;
     state.density = config_.windowDensity;
     state.minutes = config_.windowMinutes;
-    if (mapWindow_ && mapWindow_->mapCanvas())
-        state.plotAspect = mapWindow_->mapCanvas()->prepare(state);
+    if (canvas) state.plotAspect = canvas->prepare(state);
     mapSelection_.plotAspect = state.plotAspect;
     return mapSelection(config_, state);
 }
@@ -439,6 +468,93 @@ void ShellController::updateMap() {
     state.density = config_.windowDensity;
     state.minutes = config_.windowMinutes;
     mapWindow_->mapCanvas()->showSnapshot(model_, selected, state, utcSeconds());
+}
+
+void ShellController::mapFocusRequested(Metric requested, bool toggle) {
+    if (!mapSelectionValid_) mapConfig();
+    Metric next = requested;
+    if (toggle && requested != Count && mapSelection_.focus == requested) next = Count;
+    bool turnedOn = false;
+    if (next != Count && !config_.readingOn(next)) {
+        config_.setReading(next, true);
+        turnedOn = true;
+    }
+    mapSelection_.focus = next;
+    if (mapWindow_ && mapWindow_->mapCanvas() && (toggle || requested != Count))
+        mapWindow_->mapCanvas()->setSelection(hud::MapKey{});
+    if (turnedOn) {
+        change();
+        return;
+    }
+    updateModel(false, false);
+    refreshPlaceholderWindows();
+    refreshTrayMenu();
+    updateOverlayVisibility();
+}
+
+void ShellController::zoomMap(double steps) {
+    if (!mapSelectionValid_) mapConfig();
+    const MapCanvas* canvas = mapWindow_ ? mapWindow_->mapCanvas() : nullptr;
+    if (!canvas || steps == 0.0) return;
+    const auto& view = canvas->view();
+    const RECT plot = canvas->picks().plot;
+    const double plotW = plot.right > plot.left ? plot.right - plot.left : view.mapWidth;
+    const double plotH = plot.bottom > plot.top ? plot.bottom - plot.top : view.mapHeight;
+    const double limit = ManualMap::limit(plotW, plotH);
+    mapSelection_.radius = std::clamp(mapSelection_.radius * std::pow(1.25, -steps),
+                                      1.0, std::clamp(limit, 1.0, 2000.0));
+    updateModel(false, false);
+    refreshPlaceholderWindows();
+}
+
+void ShellController::panMapBy(double eastMiles, double northMiles) {
+    if (!mapSelectionValid_) mapConfig();
+    const Place origin = mapSelection_.location.valid() ? mapSelection_.location
+                                                        : config_.place;
+    if (!origin.valid()) return;
+    mapSelection_.location = offsetPlace(origin, eastMiles, northMiles);
+    updateModel(false, false);
+    refreshPlaceholderWindows();
+}
+
+void ShellController::selectMap(const hud::MapKey& key) {
+    if (!mapWindow_ || !mapWindow_->mapCanvas()) return;
+    MapCanvas* canvas = mapWindow_->mapCanvas();
+    const hud::MapKey next = (!(canvas->selection() == key) && key.type != Count)
+                            ? key : hud::MapKey{};
+    canvas->setSelection(next);
+    if (mapOpen_) updateMap();
+    else canvas->update();
+    refreshPlaceholderWindows();
+}
+
+void ShellController::recenterMap() {
+    if (!mapSelectionValid_) mapConfig();
+    mapSelection_.location = {};
+    mapSelection_.newsTown = {};
+    mapSelection_.radius = ManualMap::homeRadius;
+    if (mapWindow_ && mapWindow_->mapCanvas())
+        mapWindow_->mapCanvas()->setSelection(hud::MapKey{});
+    updateModel(false, false);
+    refreshPlaceholderWindows();
+}
+
+void ShellController::resetMapViewState() {
+    if (!mapSelectionValid_) {
+        mapSelection_ = MapSelectionState{};
+        mapSelection_.window = true;
+        mapSelectionValid_ = true;
+    }
+    mapSelection_.home = config_.place;
+    mapSelection_.location = {};
+    mapSelection_.newsTown = {};
+    mapSelection_.radius = ManualMap::homeRadius;
+    mapSelection_.focus = Count;
+    mapSelection_.density = config_.windowDensity;
+    mapSelection_.minutes = config_.windowMinutes;
+    mapAlertFilter_ = config_.alertsOnly;
+    if (mapWindow_ && mapWindow_->mapCanvas())
+        mapWindow_->mapCanvas()->setSelection(hud::MapKey{});
 }
 
 void ShellController::pollSample(const Config& active, Tick now) {
@@ -716,7 +832,10 @@ void ShellController::applyChangedActiveView() {
     const Config active = config_.active();
     const Tick now = defaultNowMs();
     const bool switched = activeMode_ != active.mode;
-    if (switched) model_.layout.preview = Count;
+    if (switched) {
+        board_.requested = Count;
+        model_.layout.preview = Count;
+    }
     if (switched && active.mode == TrafficMode && active.on(Aircraft)) {
         model_.showAircraft(now);
     } else if (active.on(Aircraft) && !(activeMask_ & bit(Aircraft))) {
@@ -749,11 +868,22 @@ void ShellController::change(bool saverOnly) {
             }
         } else {
             mapOpen_ = false;
-            if (mapWindow_) mapWindow_->hide();
+            if (mapWindow_) {
+                if (mapWindow_->rememberWindow()) requestSave();
+                mapWindow_->hide();
+            }
+            resetMapViewState();
             showHud();
         }
     }
     if (mapOpen_) {
+        if (activeMode_ != config_.mode) {
+            if (!mapSelectionValid_) mapConfig();
+            mapSelection_.focus = Count;
+            board_.requested = Count;
+            model_.layout.preview = Count;
+            activeMode_ = config_.mode;
+        }
         // Map mode has its own derived config; recompute selection/home state
         // and refresh map-aware feed demand before repainting.
         updateModel(false, false);
@@ -803,7 +933,10 @@ void ShellController::shutdown() {
     if (tray_) tray_->hide();
     if (menu_) menu_->hide();
     if (overlay_) overlay_->hide();
-    if (mapWindow_) mapWindow_->hide();
+    if (mapWindow_) {
+        if (mapWindow_->rememberWindow()) requestSave();
+        mapWindow_->hide();
+    }
     if (settingsWindow_) settingsWindow_->hide();
 }
 
@@ -827,7 +960,13 @@ void ShellController::openMap() {
     refreshPlaceholderWindows();
     refreshTrayMenu();
     if (mapWindow_) {
-        mapWindow_->show();
+        const bool firstShow = !mapWindow_->placementApplied();
+        if (firstShow) mapWindow_->applyPlacement();
+        // Mirror legacy MapWindow::open(): the first show starts maximized
+        // when persisted, and reopening a minimized window restores it.
+        if (config_.windowMaximized) mapWindow_->showMaximized();
+        else if (!firstShow && mapWindow_->isMinimized()) mapWindow_->showNormal();
+        else mapWindow_->show();
         mapWindow_->raise();
         mapWindow_->activateWindow();
     }
@@ -838,8 +977,12 @@ void ShellController::openMap() {
 void ShellController::closeMap() {
     const bool wasOpen = mapOpen_;
     mapOpen_ = false;
-    if (mapWindow_) mapWindow_->hide();
+    if (mapWindow_) {
+        if (mapWindow_->rememberWindow()) requestSave();
+        mapWindow_->hide();
+    }
     if (!wasOpen) return;
+    resetMapViewState();
     const bool nextHidden = config_.windowed || beforeMapHidden_;
     if (saverOpen_) {
         if (!nextHidden) {
@@ -876,6 +1019,7 @@ void ShellController::showHud() {
     if (mapOpen_) {
         mapOpen_ = false;
         if (mapWindow_) mapWindow_->hide();
+        resetMapViewState();
     }
     placeOverlay();
     model_.layout.settle(defaultNowMs());
@@ -922,7 +1066,12 @@ void ShellController::nextReading() {
 void ShellController::setMode(int index) {
     if (index < 0 || index >= ModeCount) return;
     config_.selectMode(Mode(index));
+    board_.requested = Count;
     model_.layout.preview = Count;
+    if (!mapSelectionValid_) mapConfig();
+    mapSelection_.focus = Count;
+    if (mapWindow_ && mapWindow_->mapCanvas())
+        mapWindow_->mapCanvas()->setSelection(hud::MapKey{});
     change();
 }
 
@@ -1094,7 +1243,17 @@ void ShellController::refreshPlaceholderWindows() {
     ensurePlaceholderWindows();
     const QString summary = placeholderSummary();
     if (mapWindow_) {
-        mapWindow_->retranslate(config_);
+        // Recompute derived map selection/navigation state before syncing the
+        // shell chrome. mapConfig() mirrors legacy refresh() invalidation.
+        mapConfig();
+        mapWindow_->retranslate();
+        MapViewState view;
+        view.center = mapSelection_.location.valid() ? mapSelection_.location
+                                                      : mapSelection_.home;
+        view.radius = mapSelection_.radius;
+        view.focus = mapSelection_.focus;
+        view.panned = mapSelection_.location.valid();
+        mapWindow_->syncMap(view);
         mapWindow_->refreshText(summary);
     }
     if (settingsWindow_ && settingsWindow_->isVisible()) {

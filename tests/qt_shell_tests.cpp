@@ -2,7 +2,7 @@
 // temporary profile so the user's real config is never touched.
 #include "qt/map_canvas.hpp"
 #include "qt/overlay_widget.hpp"
-#include "qt/placeholder_windows.hpp"
+#include "qt/map_window.hpp"
 #include "qt/saver_window.hpp"
 #include "qt/settings_dialog.hpp"
 #include "qt/screensaver_widget.hpp"
@@ -19,15 +19,20 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QContextMenuEvent>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
+#include <QKeyEvent>
+#include <QKeySequence>
 #include <QLabel>
+#include <QLayout>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -43,7 +48,9 @@
 #include <QTcpSocket>
 #include <QThread>
 #include <QTimer>
+#include <QToolButton>
 #include <QUrl>
+#include <QWheelEvent>
 
 #include <algorithm>
 #include <atomic>
@@ -920,7 +927,7 @@ bool testMapCanvasPersistentRenderAndConfig() {
     CHECK(controller.initialize(QString::fromStdWString(profile.wstring()), true));
     controller.start(false, false, false, false, false);
     CHECK(controller.mapOpen());
-    MapPlaceholder* map = controller.mapWindow();
+    MapWindow* map = controller.mapWindow();
     CHECK(map != nullptr);
     MapCanvas* canvas = map->mapCanvas();
     CHECK(canvas != nullptr);
@@ -975,6 +982,758 @@ bool testMapCanvasPersistentRenderAndConfig() {
     CHECK(canvas->view().config.browsingMap);
     CHECK(!canvas->view().config.on(Weather));
     CHECK(controller.config().place.name == L"Testville");
+
+    controller.shutdown();
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    return true;
+}
+
+
+bool testMapWindowShellControlsAndSidebarContract() {
+    Config cfg;
+    cfg.language = Language::English;
+    cfg.windowGroups = (1u << TrafficMode) | (1u << EnvironmentMode) |
+                       (1u << SpaceMode);
+    cfg.setAllReadings(false);
+    cfg.setReading(Aircraft, true);
+    cfg.setReading(LaunchBar, true);
+    cfg.topography = false;
+    cfg.waterways = true;
+    cfg.windowDensity = 64;
+    cfg.windowMinutes = 180;
+    cfg.mode = TrafficMode;
+    cfg.alertsOnly = false;
+    cfg.priority = true;
+    cfg.tones = false;
+
+    int changed = 0;
+    int saved = 0;
+    int closed = 0;
+    int widgetMode = 0;
+    int settings = 0;
+    int saver = 0;
+    int quit = 0;
+    int recenter = 0;
+    Metric focusRequestedMetric = EndMetric;
+    bool focusRequestedToggle = false;
+    int setModeValue = -1;
+    MapKey selectedKey;
+    selectedKey.type = Aircraft;
+
+    MapWindow::Callbacks callbacks;
+    callbacks.changed = [&] { ++changed; };
+    callbacks.saveWindow = [&] { ++saved; };
+    callbacks.close = [&] { ++closed; };
+    callbacks.widgetMode = [&] { ++widgetMode; };
+    callbacks.openSettings = [&] { ++settings; };
+    callbacks.openSaver = [&] { ++saver; };
+    callbacks.quit = [&] { ++quit; };
+    callbacks.recenter = [&] { ++recenter; };
+    callbacks.select = [&](const MapKey& key) { selectedKey = key; };
+    callbacks.focusRequested = [&](Metric metric, bool toggle) {
+        focusRequestedMetric = metric;
+        focusRequestedToggle = toggle;
+    };
+    callbacks.setMode = [&](int index) { setModeValue = index; };
+
+    MapWindow map(cfg, callbacks);
+    CHECK(map.windowTitle().contains(translated(cfg, L"Map window")));
+    auto* content = map.findChild<QWidget*>(QStringLiteral("mapSidebarContent"));
+    CHECK(content != nullptr && content->layout() != nullptr);
+    auto sidebarRows = [&]() {
+        QList<QWidget*> rows;
+        for (int i = 0; i < content->layout()->count(); ++i) {
+            if (QLayoutItem* item = content->layout()->itemAt(i)) {
+                if (QWidget* widget = item->widget()) rows.append(widget);
+            }
+        }
+        return rows;
+    };
+    auto groupHeaders = [&]() {
+        QList<QToolButton*> headers;
+        for (QWidget* row : sidebarRows()) {
+            if (row->objectName() == QStringLiteral("mapGroupHeader")) {
+                if (auto* button = qobject_cast<QToolButton*>(row))
+                    headers.append(button);
+            }
+        }
+        return headers;
+    };
+    auto readingSwitch = [&](Metric id) -> QCheckBox* {
+        for (QCheckBox* check : map.findChildren<QCheckBox*>(
+                 QStringLiteral("mapReadingSwitch"))) {
+            if (check->property("metric").toInt() == int(id)) return check;
+        }
+        return nullptr;
+    };
+    auto readingButton = [&](Metric id) -> QPushButton* {
+        for (QPushButton* button : map.findChildren<QPushButton*>(
+                 QStringLiteral("mapReadingButton"))) {
+            if (button->property("metric").toInt() == int(id)) return button;
+        }
+        return nullptr;
+    };
+    auto rowReadingMetric = [](QWidget* row) -> int {
+        if (!row) return -1;
+        for (QPushButton* button : row->findChildren<QPushButton*>(
+                 QStringLiteral("mapReadingButton"))) {
+            return button->property("metric").toInt();
+        }
+        return -1;
+    };
+
+    // Sidebar group membership/order mirrors legacy MapWindow::layout().
+    const Mode expectedGroups[] = {
+        TrafficMode, EnvironmentMode, SpaceMode, RadioMode,
+        NetworkMode, InfrastructureMode, NewsMode
+    };
+    auto headers = groupHeaders();
+    CHECK(headers.size() == int(std::size(expectedGroups)));
+    for (int i = 0; i < headers.size(); ++i) {
+        CHECK(headers[i]->property("mode").toInt() == int(expectedGroups[i]));
+        const bool expanded = (cfg.windowGroups & (1u << int(expectedGroups[i]))) != 0;
+        CHECK(headers[i]->text().startsWith(expanded ? QStringLiteral("▾")
+                                                       : QStringLiteral("▸")));
+        CHECK(headers[i]->text().contains(
+            translated(cfg, modes[int(expectedGroups[i])])));
+    }
+    const auto initialRows = sidebarRows();
+    int trafficHeader = -1, envHeader = -1, spaceHeader = -1;
+    for (int i = 0; i < initialRows.size(); ++i) {
+        if (initialRows[i]->objectName() != QStringLiteral("mapGroupHeader")) continue;
+        const int mode = initialRows[i]->property("mode").toInt();
+        if (mode == int(TrafficMode)) trafficHeader = i;
+        if (mode == int(EnvironmentMode)) envHeader = i;
+        if (mode == int(SpaceMode)) spaceHeader = i;
+    }
+    CHECK(trafficHeader >= 0 && envHeader > trafficHeader && spaceHeader > envHeader);
+
+    // Environment layers precede reading rows.
+    CHECK(initialRows[envHeader + 1]->findChild<QCheckBox*>(
+              QStringLiteral("mapTopographySwitch")) != nullptr);
+    CHECK(initialRows[envHeader + 2]->findChild<QCheckBox*>(
+              QStringLiteral("mapWaterwaysSwitch")) != nullptr);
+    CHECK(rowReadingMetric(initialRows[envHeader + 3]) >= 0);
+
+    // Traffic reading rows contain Road followed by Roads then RoadCameras.
+    QList<int> trafficReadings;
+    for (int i = trafficHeader + 1; i < envHeader; ++i) {
+        const int metric = rowReadingMetric(initialRows[i]);
+        if (metric >= 0) trafficReadings.append(metric);
+    }
+    const int roadIndex = trafficReadings.indexOf(int(Road));
+    CHECK(roadIndex >= 0);
+    CHECK(roadIndex + 2 < trafficReadings.size());
+    CHECK(trafficReadings[roadIndex + 1] == int(Roads));
+    CHECK(trafficReadings[roadIndex + 2] == int(RoadCameras));
+    CHECK(readingButton(Roads) != nullptr && readingButton(RoadCameras) != nullptr);
+
+    // Space owns the launch bar row.
+    QList<int> spaceReadings;
+    int networkHeader = -1;
+    for (int i = 0; i < initialRows.size(); ++i) {
+        if (initialRows[i]->objectName() == QStringLiteral("mapGroupHeader") &&
+            initialRows[i]->property("mode").toInt() == int(NetworkMode))
+            networkHeader = i;
+    }
+    CHECK(networkHeader > spaceHeader);
+    for (int i = spaceHeader + 1; i < networkHeader; ++i) {
+        const int metric = rowReadingMetric(initialRows[i]);
+        if (metric >= 0) spaceReadings.append(metric);
+    }
+    CHECK(spaceReadings.contains(int(LaunchBar)));
+
+    // Collapsed Radio has no child rows until its header is expanded.
+    int radioHeader = -1;
+    for (int i = 0; i < initialRows.size(); ++i) {
+        if (initialRows[i]->objectName() == QStringLiteral("mapGroupHeader") &&
+            initialRows[i]->property("mode").toInt() == int(RadioMode))
+            radioHeader = i;
+    }
+    CHECK(radioHeader > spaceHeader);
+    int radioRows = 0;
+    for (int i = radioHeader + 1; i < networkHeader; ++i)
+        if (rowReadingMetric(initialRows[i]) >= 0) ++radioRows;
+    CHECK(radioRows == 0);
+    const int readingButtonsBefore = map.findChildren<QPushButton*>(
+        QStringLiteral("mapReadingButton")).size();
+    {
+        QToolButton* radio = nullptr;
+        for (QToolButton* header : groupHeaders()) {
+            if (header->property("mode").toInt() == int(RadioMode)) radio = header;
+        }
+        CHECK(radio != nullptr);
+        const int saveBefore = saved;
+        radio->click();
+        CHECK((cfg.windowGroups & (1u << int(RadioMode))) != 0);
+        CHECK(saved == saveBefore + 1);
+    }
+    CHECK(map.findChildren<QPushButton*>(
+              QStringLiteral("mapReadingButton")).size() > readingButtonsBefore);
+    CHECK(!groupHeaders().isEmpty());
+    {
+        QToolButton* radio = nullptr;
+        for (QToolButton* header : groupHeaders()) {
+            if (header->property("mode").toInt() == int(RadioMode)) radio = header;
+        }
+        CHECK(radio != nullptr && radio->text().startsWith(QStringLiteral("▾")));
+        radio->click();
+        CHECK((cfg.windowGroups & (1u << int(RadioMode))) == 0);
+    }
+    CHECK(map.findChildren<QPushButton*>(
+              QStringLiteral("mapReadingButton")).size() == readingButtonsBefore);
+
+    // Environment switches are synced in place and edit Config directly.
+    auto* topo = map.findChild<QCheckBox*>(QStringLiteral("mapTopographySwitch"));
+    auto* water = map.findChild<QCheckBox*>(QStringLiteral("mapWaterwaysSwitch"));
+    CHECK(topo && !topo->isChecked() && water && water->isChecked());
+    int before = changed;
+    topo->setChecked(true);
+    CHECK(cfg.topography && changed == before + 1);
+    water->setChecked(false);
+    CHECK(!cfg.waterways && changed == before + 2);
+    MapViewState view;
+    view.center = cfg.place;
+    view.radius = ManualMap::homeRadius;
+    view.focus = Count;
+    view.panned = false;
+    map.syncMap(view);
+    map.retranslate();
+    CHECK(map.findChild<QCheckBox*>(QStringLiteral("mapTopographySwitch")) == topo);
+    CHECK(map.findChild<QCheckBox*>(QStringLiteral("mapWaterwaysSwitch")) == water);
+    CHECK(topo->isChecked() && !water->isChecked());
+
+    // Reading switches and focus buttons report through callbacks.
+    auto* aircraftSwitch = readingSwitch(Aircraft);
+    auto* aircraftButton = readingButton(Aircraft);
+    CHECK(aircraftSwitch && aircraftSwitch->isChecked());
+    CHECK(aircraftButton != nullptr);
+    before = changed;
+    aircraftSwitch->setChecked(false);
+    CHECK(!cfg.readingOn(Aircraft) && changed == before + 1);
+    aircraftSwitch->setChecked(true);
+    CHECK(cfg.readingOn(Aircraft) && changed == before + 2);
+    focusRequestedMetric = EndMetric;
+    focusRequestedToggle = false;
+    aircraftButton->click();
+    CHECK(focusRequestedMetric == Aircraft && focusRequestedToggle);
+
+    view.focus = Aircraft;
+    map.syncMap(view);
+    auto* focusLabel = map.findChild<QLabel*>(QStringLiteral("mapFocusLabel"));
+    CHECK(focusLabel && focusLabel->text() ==
+          translated(cfg, readingName(Aircraft)));
+    auto* placeLabel = map.findChild<QLabel*>(QStringLiteral("mapPlaceLabel"));
+    auto* rangeLabel = map.findChild<QLabel*>(QStringLiteral("mapRangeLabel"));
+    auto* homeButton = map.findChild<QPushButton*>(QStringLiteral("mapHomeButton"));
+    CHECK(placeLabel && rangeLabel && homeButton);
+    CHECK(placeLabel->text() == toQString(cfg.place.name));
+    CHECK(!rangeLabel->text().isEmpty());
+    CHECK(!homeButton->isEnabled());
+    bool homeHit = false;
+    QObject::connect(homeButton, &QPushButton::clicked, [&] { homeHit = true; });
+    view.panned = true;
+    view.radius = 8.5;
+    view.center = Place{L"Elsewhere", 1.0, 2.0, L""};
+    map.syncMap(view);
+    CHECK(placeLabel->text() == QStringLiteral("Elsewhere"));
+    CHECK(rangeLabel->text().contains(QStringLiteral("8.5")));
+    CHECK(homeButton->isEnabled());
+    before = recenter;
+    homeButton->click();
+    CHECK(homeHit && recenter == before + 1);
+
+    // Density and age controls map through log density and report presets.
+    auto* densitySlider = map.findChild<QSlider*>(QStringLiteral("mapDensitySlider"));
+    auto* densityValue = map.findChild<QLabel*>(QStringLiteral("mapDensityValue"));
+    auto* ageSlider = map.findChild<QSlider*>(QStringLiteral("mapAgeSlider"));
+    auto* ageValue = map.findChild<QLabel*>(QStringLiteral("mapAgeValue"));
+    CHECK(densitySlider && densityValue && ageSlider && ageValue);
+    CHECK(ageSlider->maximum() == int(std::size(reportMinutes)) - 1);
+    before = changed;
+    densitySlider->setValue(0);
+    CHECK(cfg.windowDensity == 10 && changed == before + 1);
+    CHECK(densityValue->text() == QStringLiteral("10"));
+    densitySlider->setValue(1000);
+    CHECK(cfg.windowDensity == maxDensity && changed == before + 2);
+    CHECK(densityValue->text() == QString::number(maxDensity));
+    map.setDensity(96);
+    CHECK(cfg.windowDensity == 96 && changed == before + 3);
+    CHECK(densityValue->text() == QStringLiteral("96"));
+    CHECK(densitySlider->value() > 0 && densitySlider->value() < 1000);
+    map.setDensity(96);
+    CHECK(changed == before + 3);
+    CHECK(densitySlider->value() == densitySlider->value());
+
+    before = changed;
+    ageSlider->setValue(0);
+    CHECK(cfg.windowMinutes == reportMinutes[0] && changed == before + 1);
+    CHECK(ageValue->text() == QStringLiteral("5 min"));
+    int hourIndex = 0;
+    for (int i = 0; i < int(std::size(reportMinutes)); ++i)
+        if (reportMinutes[i] == 60) hourIndex = i;
+    ageSlider->setValue(hourIndex);
+    CHECK(cfg.windowMinutes == 60 && changed == before + 2);
+    CHECK(ageValue->text() == QStringLiteral("1 h"));
+    map.setAgeMinutes(250);
+    CHECK(cfg.windowMinutes == 180 && changed == before + 3);
+    CHECK(ageValue->text() == QStringLiteral("3 h"));
+    map.setAgeMinutes(180);
+    CHECK(changed == before + 3);
+
+    // File menu contains the legacy five commands and no About entry.
+    QMenu* fileMenu = map.fileMenu();
+    QMenu* modeMenu = map.modeMenu();
+    CHECK(fileMenu && modeMenu);
+    const auto fileActions = fileMenu->actions();
+    CHECK(fileActions.size() == 5);
+    CHECK(fileActions[0]->text() == translated(cfg, L"&Settings…"));
+    CHECK(fileActions[0]->shortcut() == QKeySequence(QStringLiteral("Ctrl+,")));
+    CHECK(fileActions[1]->text() == translated(cfg, L"Widget mode"));
+    CHECK(fileActions[2]->text() == translated(cfg, L"Screensaver"));
+    CHECK(fileActions[3]->text() == translated(cfg, L"Close window"));
+    CHECK(fileActions[3]->shortcut() == QKeySequence(QStringLiteral("Ctrl+W")));
+    CHECK(fileActions[4]->text() == translated(cfg, L"&Quit"));
+    CHECK(fileActions[4]->shortcut() == QKeySequence(QStringLiteral("Ctrl+Q")));
+    CHECK(findMenuAction(fileMenu, translated(cfg, L"&About && credits")) == nullptr);
+    before = settings;
+    fileActions[0]->trigger();
+    CHECK(settings == before + 1);
+    before = widgetMode;
+    fileActions[1]->trigger();
+    CHECK(widgetMode == before + 1);
+    before = saver;
+    fileActions[2]->trigger();
+    CHECK(saver == before + 1);
+    before = closed;
+    fileActions[3]->trigger();
+    CHECK(closed == before + 1);
+    before = quit;
+    fileActions[4]->trigger();
+    CHECK(quit == before + 1);
+
+    // Footer buttons call the same shell callbacks.
+    auto* widgetButton = map.findChild<QPushButton*>(QStringLiteral("mapWidgetButton"));
+    auto* saverButton = map.findChild<QPushButton*>(QStringLiteral("mapSaverButton"));
+    auto* settingsButton = map.findChild<QPushButton*>(QStringLiteral("mapSettingsButton"));
+    auto* closeButton = map.findChild<QPushButton*>(QStringLiteral("mapCloseButton"));
+    CHECK(widgetButton && saverButton && settingsButton && closeButton);
+    before = widgetMode;
+    widgetButton->click();
+    CHECK(widgetMode == before + 1);
+    before = saver;
+    saverButton->click();
+    CHECK(saver == before + 1);
+    before = settings;
+    settingsButton->click();
+    CHECK(settings == before + 1);
+    before = closed;
+    closeButton->click();
+    CHECK(closed == before + 1);
+
+    // Mode menu quick actions, all-toggle text and preset availability.
+    const auto modeActionsList = modeMenu->actions();
+    CHECK(modeActionsList.size() == 5 + ModeCount);
+    CHECK(!modeActionsList[0]->isSeparator() && modeActionsList[0]->isCheckable());
+    CHECK(modeActionsList[4]->isSeparator());
+    CHECK(!modeActionsList[0]->isChecked());
+    CHECK(modeActionsList[1]->isChecked());
+    CHECK(!modeActionsList[2]->isChecked());
+    before = changed;
+    modeActionsList[0]->trigger();
+    CHECK(cfg.alertsOnly && changed == before + 1);
+    modeActionsList[1]->trigger();
+    CHECK(!cfg.priority && changed == before + 2);
+    modeActionsList[2]->trigger();
+    CHECK(cfg.tones && changed == before + 3);
+    CHECK(modeActionsList[3]->text() == translated(cfg, L"Clear all"));
+    focusRequestedMetric = EndMetric;
+    focusRequestedToggle = false;
+    before = changed;
+    modeActionsList[3]->trigger();
+    CHECK(!cfg.anyReading() && !cfg.topography && !cfg.waterways);
+    CHECK(focusRequestedMetric == Count && focusRequestedToggle);
+    CHECK(changed == before + 1);
+    map.retranslate();
+    CHECK(modeMenu->actions()[3]->text() == translated(cfg, L"Turn all on"));
+    modeActionsList[3]->trigger();
+    CHECK(cfg.anyReading() && cfg.topography && cfg.waterways);
+    CHECK(focusRequestedMetric == Count && focusRequestedToggle);
+    map.retranslate();
+    CHECK(modeMenu->actions()[3]->text() == translated(cfg, L"Clear all"));
+    const bool availability[] = {
+        true, false, false, true, true, true,
+        true, true, false, true, true
+    };
+    static_assert(std::size(availability) == ModeCount, "mode visibility table");
+    for (int i = 0; i < ModeCount; ++i) {
+        QAction* action = modeActionsList[5 + i];
+        CHECK(action->text() == translated(cfg, modes[i]));
+        CHECK(action->isVisible() == availability[i]);
+        CHECK(action->isChecked() == (i == int(cfg.mode)));
+    }
+    setModeValue = -1;
+    modeActionsList[5 + int(NetworkMode)]->trigger();
+    CHECK(setModeValue == int(NetworkMode));
+
+    // Language retranslation rebuilds translated sidebar labels and menus.
+    cfg.language = Language::Japanese;
+    map.retranslate();
+    CHECK(map.windowTitle().contains(translated(cfg, L"Map window")));
+    CHECK(map.findChild<QPushButton*>(QStringLiteral("mapFileButton"))->text() ==
+          translated(cfg, L"File"));
+    CHECK(map.findChild<QPushButton*>(QStringLiteral("mapModeButton"))->text() ==
+          translated(cfg, L"Mode"));
+    CHECK(map.findChild<QLabel*>(QStringLiteral("mapDensityLabel"))->text() ==
+          translated(cfg, L"Density"));
+    CHECK(map.findChild<QLabel*>(QStringLiteral("mapAgeLabel"))->text() ==
+          translated(cfg, L"Updated within"));
+    CHECK(widgetButton->text() == translated(cfg, L"Widget mode"));
+    CHECK(saverButton->text() == translated(cfg, L"Screensaver"));
+    CHECK(settingsButton->text() == translated(cfg, L"&Settings…"));
+    CHECK(closeButton->text() == translated(cfg, L"Close window"));
+    const auto jpFile = fileMenu->actions();
+    CHECK(jpFile[0]->text() == translated(cfg, L"&Settings…"));
+    CHECK(jpFile[1]->text() == translated(cfg, L"Widget mode"));
+    CHECK(jpFile[2]->text() == translated(cfg, L"Screensaver"));
+    CHECK(jpFile[3]->text() == translated(cfg, L"Close window"));
+    CHECK(jpFile[4]->text() == translated(cfg, L"&Quit"));
+    const auto jpMode = modeMenu->actions();
+    CHECK(jpMode[0]->text() == translated(cfg, L"Alerts only"));
+    CHECK(jpMode[1]->text() == translated(cfg, L"Event priority"));
+    CHECK(jpMode[2]->text() == translated(cfg, L"Sound effects"));
+    for (int i = 0; i < ModeCount; ++i)
+        CHECK(jpMode[5 + i]->text() == translated(cfg, modes[i]));
+    CHECK(groupHeaders().size() == int(std::size(expectedGroups)));
+    CHECK(groupHeaders()[0]->text().contains(
+        translated(cfg, modes[int(TrafficMode)])));
+    auto* jpAircraftButton = readingButton(Aircraft);
+    CHECK(jpAircraftButton && jpAircraftButton->text() ==
+          translated(cfg, readingName(Aircraft)));
+    CHECK(focusLabel->text() == translated(cfg, readingName(Aircraft)));
+    auto* jpTopo = map.findChild<QCheckBox*>(QStringLiteral("mapTopographySwitch"));
+    auto* jpWater = map.findChild<QCheckBox*>(QStringLiteral("mapWaterwaysSwitch"));
+    CHECK(jpTopo && jpTopo->text() == translated(cfg, L"Topography"));
+    CHECK(jpWater && jpWater->text() == translated(cfg, L"Waterways"));
+
+    // Right-clicking a group header toggles the whole group directly.
+    QToolButton* trafficHeaderButton = nullptr;
+    for (QToolButton* header : groupHeaders()) {
+        if (header->property("mode").toInt() == int(TrafficMode))
+            trafficHeaderButton = header;
+    }
+    CHECK(trafficHeaderButton != nullptr);
+    focusRequestedMetric = EndMetric;
+    before = changed;
+    QContextMenuEvent context(QContextMenuEvent::Mouse, QPoint(5, 5),
+                              trafficHeaderButton->mapToGlobal(QPoint(5, 5)));
+    QCoreApplication::sendEvent(trafficHeaderButton, &context);
+    CHECK(!cfg.readingOn(Aircraft) && !cfg.readingOn(Road));
+    CHECK(!cfg.readingOn(Roads) && !cfg.readingOn(RoadCameras));
+    CHECK(focusRequestedMetric == Count && !focusRequestedToggle);
+    CHECK(changed == before + 1);
+    QCoreApplication::sendEvent(trafficHeaderButton, &context);
+    CHECK(cfg.readingOn(Aircraft) && cfg.readingOn(Road));
+    CHECK(cfg.readingOn(Roads) && cfg.readingOn(RoadCameras));
+    CHECK(changed == before + 2);
+
+    // Environment group toggling also flips both map layers.
+    cfg.topography = false;
+    cfg.waterways = true;
+    for (int i = 0; i < ReadingEnd; ++i)
+        if (inMode(EnvironmentMode, Metric(i))) cfg.setReading(Metric(i), true);
+    map.toggleGroup(EnvironmentMode);
+    CHECK(!cfg.topography && !cfg.waterways);
+    CHECK(!cfg.readingOn(Parks));
+    map.toggleGroup(EnvironmentMode);
+    CHECK(cfg.topography && cfg.waterways);
+    CHECK(cfg.readingOn(Parks) && cfg.readingOn(Radiation));
+
+    // Keyboard shortcuts route to the shell and do not double-trigger.
+    auto sendKey = [&](int key, Qt::KeyboardModifiers mods = Qt::NoModifier) {
+        QKeyEvent event(QEvent::KeyPress, key, mods);
+        QCoreApplication::sendEvent(&map, &event);
+        return event.isAccepted();
+    };
+    const bool sidebarBefore = map.sidebarVisible();
+    CHECK(sendKey(Qt::Key_B, Qt::ControlModifier));
+    CHECK(map.sidebarVisible() != sidebarBefore);
+    sendKey(Qt::Key_B, Qt::ControlModifier);
+    CHECK(map.sidebarVisible() == sidebarBefore);
+    before = recenter;
+    CHECK(sendKey(Qt::Key_Home, Qt::ControlModifier));
+    CHECK(recenter == before + 1);
+    selectedKey.type = Aircraft;
+    CHECK(sendKey(Qt::Key_Escape));
+    CHECK(selectedKey.type == Count);
+    before = settings;
+    CHECK(sendKey(Qt::Key_Comma, Qt::ControlModifier));
+    CHECK(settings == before + 1);
+    before = closed;
+    CHECK(sendKey(Qt::Key_W, Qt::ControlModifier));
+    CHECK(closed == before + 1);
+    before = quit;
+    CHECK(sendKey(Qt::Key_Q, Qt::ControlModifier));
+    CHECK(quit == before + 1);
+    before = recenter + settings + closed + quit;
+    sendKey(Qt::Key_F, Qt::ControlModifier); // Search is M5E.
+    CHECK(recenter + settings + closed + quit == before);
+    map.show();
+    QCoreApplication::processEvents();
+    sendKey(Qt::Key_F10);
+    QCoreApplication::processEvents();
+    CHECK(fileMenu->isVisible());
+    fileMenu->hide();
+    map.hide();
+    return true;
+}
+
+bool testMapShellNavigationSelectionAndPlacementContract() {
+    const auto root = tempRoot("m5d-map");
+    const auto profile = root / "map-shell.json";
+    Config seed;
+    seed.windowed = true;
+    seed.place = Place{L"Testville", 40.0, -75.0, L", US"};
+    seed.language = Language::English;
+    seed.setAllReadings(false);
+    seed.setReading(Aircraft, true);
+    seed.setReading(Marine, false);
+    seed.setReading(Parks, true);
+    seed.setReading(Road, true);
+    seed.setReading(Roads, true);
+    seed.windowGroups = (1u << TrafficMode) | (1u << EnvironmentMode);
+    seed.windowDensity = 128;
+    seed.windowMinutes = 360;
+    seed.windowDisplay = L"missing-display";
+    seed.windowLeft = 20;
+    seed.windowTop = 30;
+    seed.windowWidth = 900;
+    seed.windowHeight = 650;
+    seed.windowMaximized = false;
+    CHECK(saveConfig(profile.wstring(), seed));
+
+    ShellController controller;
+    CHECK(controller.initialize(QString::fromStdWString(profile.wstring()), true));
+    controller.start(false, false, false, false, false);
+    CHECK(controller.mapOpen());
+    MapWindow* map = controller.mapWindow();
+    CHECK(map != nullptr && map->isVisible());
+    MapCanvas* canvas = map->mapCanvas();
+    CHECK(canvas != nullptr);
+    CHECK(map->placementApplied());
+
+    // Missing saved display falls back to centering on the target monitor.
+    QScreen* screen = QGuiApplication::primaryScreen();
+    CHECK(screen != nullptr);
+    const QRect work = screen->availableGeometry();
+    const int expectedW = std::clamp(seed.windowWidth, std::min(810, work.width()),
+                                     work.width());
+    const int expectedH = std::clamp(seed.windowHeight, std::min(520, work.height()),
+                                     work.height());
+    const int expectedX = work.left() + (work.width() - expectedW) / 2;
+    const int expectedY = work.top() + (work.height() - expectedH) / 2;
+    CHECK(map->width() == expectedW && map->height() == expectedH);
+    CHECK(map->x() == expectedX && map->y() == expectedY);
+    CHECK(map->findChild<QLabel*>(QStringLiteral("mapPlaceLabel"))->text() ==
+          QStringLiteral("Testville"));
+    CHECK(map->findChild<QLabel*>(QStringLiteral("mapDensityValue"))->text() ==
+          QStringLiteral("128"));
+    CHECK(map->findChild<QLabel*>(QStringLiteral("mapAgeValue"))->text() ==
+          QStringLiteral("6 h"));
+    CHECK(waitFor([&] { return canvas->hasFrame(); }, 10000));
+    CHECK(canvas->picks().plot.right > canvas->picks().plot.left);
+    CHECK(canvas->picks().plot.bottom > canvas->picks().plot.top);
+    CHECK(canvas->view().config.windowRadius == ManualMap::homeRadius);
+    CHECK(canvas->view().config.place.name == seed.place.name);
+
+    auto plotCenterWidget = [&]() {
+        const RECT plot = canvas->picks().plot;
+        const double cx = (plot.left + plot.right) * 0.5;
+        const double cy = (plot.top + plot.bottom) * 0.5;
+        const double sx = double(canvas->width()) / std::max(1, canvas->view().width);
+        const double sy = double(canvas->height()) / std::max(1, canvas->view().height);
+        return QPointF(cx * sx, cy * sy);
+    };
+
+    // Wheel over the plot zooms through the controller into mapSelection.
+    const QPointF center = plotCenterWidget();
+    QWheelEvent wheel(center, canvas->mapToGlobal(center.toPoint()), QPoint(),
+                      QPoint(0, 120), Qt::NoButton, Qt::NoModifier,
+                      Qt::NoScrollPhase, false);
+    QCoreApplication::sendEvent(canvas, &wheel);
+    CHECK(canvas->view().config.windowRadius < ManualMap::homeRadius);
+    CHECK(canvas->view().config.windowRadius > 1.0);
+    const double zoomedRadius = canvas->view().config.windowRadius;
+
+    // Dragging pans the shared map origin and enables recenter.
+    const QPointF dragStart = plotCenterWidget();
+    QMouseEvent press(QEvent::MouseButtonPress, dragStart,
+                      canvas->mapToGlobal(dragStart.toPoint()),
+                      Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(canvas, &press);
+    const QPointF dragEnd = dragStart + QPointF(24, 12);
+    QMouseEvent move(QEvent::MouseMove, dragEnd,
+                     canvas->mapToGlobal(dragEnd.toPoint()),
+                     Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(canvas, &move);
+    CHECK(canvas->view().config.mapPanned);
+    CHECK(canvas->view().config.place.name != seed.place.name);
+    auto* homeButton = map->findChild<QPushButton*>(QStringLiteral("mapHomeButton"));
+    CHECK(homeButton && homeButton->isEnabled());
+    CHECK(map->findChild<QLabel*>(QStringLiteral("mapPlaceLabel"))->text() ==
+          toQString(canvas->view().config.place.name));
+    CHECK(std::abs(canvas->view().config.windowRadius - zoomedRadius) < 1e-6);
+    QMouseEvent release(QEvent::MouseButtonRelease, dragEnd,
+                        canvas->mapToGlobal(dragEnd.toPoint()),
+                        Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(canvas, &release);
+
+    // Recenter returns to the configured home, radius and selection.
+    homeButton->click();
+    CHECK(canvas->view().config.place.name == seed.place.name);
+    CHECK(canvas->view().config.windowRadius == ManualMap::homeRadius);
+    CHECK(!canvas->view().config.mapPanned);
+    CHECK(canvas->selection().type == Count);
+    CHECK(!homeButton->isEnabled());
+
+    // Selection invalidation mirrors legacy MapWindow::refresh().
+    MapKey parksKey;
+    parksKey.type = Parks;
+    parksKey.name = L"Park";
+    canvas->setSelection(parksKey);
+    controller.config().alertsOnly = true;
+    controller.change();
+    CHECK(canvas->selection().type == Parks);
+    MapKey aircraftKey;
+    aircraftKey.type = Aircraft;
+    aircraftKey.track = 4242;
+    canvas->setSelection(aircraftKey);
+    controller.change();
+    CHECK(canvas->selection().type == Aircraft);
+    controller.config().alertsOnly = false;
+    controller.change();
+    CHECK(canvas->selection().type == Count);
+
+    canvas->setSelection(aircraftKey);
+    controller.config().setReading(Aircraft, false);
+    controller.change();
+    CHECK(canvas->selection().type == Count);
+    controller.config().setReading(Aircraft, true);
+    controller.change();
+    controller.config().setReading(Marine, true);
+
+    // Focusing a reading clears selection; mismatched selected reading clears.
+    QPushButton* airButton = nullptr;
+    for (QPushButton* button : map->findChildren<QPushButton*>(
+             QStringLiteral("mapReadingButton"))) {
+        if (button->property("metric").toInt() == int(Aircraft)) airButton = button;
+    }
+    CHECK(airButton != nullptr);
+    airButton->click();
+    auto* focusLabel = map->findChild<QLabel*>(QStringLiteral("mapFocusLabel"));
+    CHECK(focusLabel != nullptr);
+    CHECK(focusLabel->text() == translated(controller.config(), readingName(Aircraft)));
+    MapKey marineKey;
+    marineKey.type = Marine;
+    marineKey.track = 77;
+    canvas->setSelection(marineKey);
+    controller.change();
+    CHECK(canvas->selection().type == Count);
+    controller.config().setReading(Aircraft, false);
+    controller.change();
+    CHECK(focusLabel->text().isEmpty());
+
+    // Home changes reset pan/radius and selection.
+    QWheelEvent wheelAgain(plotCenterWidget(),
+                           canvas->mapToGlobal(plotCenterWidget().toPoint()), QPoint(),
+                           QPoint(0, 120), Qt::NoButton, Qt::NoModifier,
+                           Qt::NoScrollPhase, false);
+    QCoreApplication::sendEvent(canvas, &wheelAgain);
+    CHECK(canvas->view().config.windowRadius < ManualMap::homeRadius);
+    canvas->setSelection(parksKey);
+    controller.config().place = Place{L"Oslo", 59.9139, 10.7522, L", NO"};
+    controller.change();
+    CHECK(canvas->view().config.place.name == L"Oslo");
+    CHECK(canvas->view().config.windowRadius == ManualMap::homeRadius);
+    CHECK(canvas->selection().type == Count);
+    CHECK(map->findChild<QLabel*>(QStringLiteral("mapPlaceLabel"))->text() ==
+          QStringLiteral("Oslo"));
+
+    // Focusing an off reading turns it on through the shell.
+    QPushButton* marineButton = nullptr;
+    for (QPushButton* button : map->findChildren<QPushButton*>(
+             QStringLiteral("mapReadingButton"))) {
+        if (button->property("metric").toInt() == int(Marine)) marineButton = button;
+    }
+    CHECK(marineButton != nullptr);
+    controller.config().setReading(Marine, false);
+    controller.change();
+    marineButton->click();
+    CHECK(controller.config().readingOn(Marine));
+    CHECK(focusLabel->text() == translated(controller.config(), readingName(Marine)));
+
+    // Density and age edits refresh the map-selected config.
+    auto* densitySlider = map->findChild<QSlider*>(QStringLiteral("mapDensitySlider"));
+    auto* ageSlider = map->findChild<QSlider*>(QStringLiteral("mapAgeSlider"));
+    CHECK(densitySlider && ageSlider);
+    densitySlider->setValue(0);
+    CHECK(controller.config().windowDensity == 10);
+    CHECK(canvas->view().config.windowDensity == 10);
+    ageSlider->setValue(0);
+    CHECK(controller.config().windowMinutes == 5);
+    CHECK(canvas->view().config.windowMinutes == 5);
+
+    // Window geometry changes persist through rememberWindow().
+    map->resize(850, 600);
+    map->move(work.left() + 12, work.top() + 20);
+    QCoreApplication::processEvents();
+    CHECK(controller.config().windowWidth == 850);
+    CHECK(controller.config().windowHeight == 600);
+    CHECK(controller.config().windowLeft == 12);
+    CHECK(controller.config().windowTop == 20);
+    const QString screenName = screen->name();
+    const QString expectedDisplay = screenName.isEmpty()
+        ? QStringLiteral("display-1") : screenName;
+    CHECK(controller.config().windowDisplay == toWString(expectedDisplay));
+
+    // Maximize/minimize preserve the restored rectangle and maximized flag.
+    map->showMaximized();
+    QCoreApplication::processEvents();
+    CHECK(controller.config().windowMaximized);
+    CHECK(controller.config().windowWidth == 850);
+    CHECK(controller.config().windowHeight == 600);
+    map->showMinimized();
+    QCoreApplication::processEvents();
+    CHECK(controller.config().windowMaximized);
+    CHECK(controller.config().windowWidth == 850);
+    CHECK(controller.mapOpen());
+    controller.closeMap();
+    CHECK(!controller.mapOpen());
+    CHECK(!map->isVisible());
+    CHECK(controller.hidden());
+    controller.openMap();
+    CHECK(controller.mapOpen());
+    CHECK(map->isVisible());
+    CHECK(map->windowState().testFlag(Qt::WindowMaximized));
+
+    // Restoring normal state persists the normal rectangle again.
+    map->showNormal();
+    QCoreApplication::processEvents();
+    CHECK(!controller.config().windowMaximized);
+    CHECK(controller.config().windowWidth == 850);
+    CHECK(controller.config().windowHeight == 600);
+
+    // Widget-mode transition closes the map and persists the profile.
+    controller.toggleWidgetMode();
+    CHECK(!controller.config().windowed);
+    CHECK(!controller.mapOpen());
+    CHECK(!map->isVisible());
+    controller.saveNow();
+    Config persisted;
+    CHECK(loadConfig(profile.wstring(), persisted));
+    CHECK(!persisted.windowed && !persisted.windowMaximized);
+    CHECK(persisted.windowWidth == 850 && persisted.windowHeight == 600);
 
     controller.shutdown();
     std::error_code ec;
@@ -3185,6 +3944,10 @@ int main() {
         {"settings_dialog_saver_page_and_shell_integration",
          testSettingsDialogSaverPageAndShellIntegration},
         {"map_canvas_persistent_render_and_config", testMapCanvasPersistentRenderAndConfig},
+        {"map_window_shell_controls_and_sidebar_contract",
+         testMapWindowShellControlsAndSidebarContract},
+        {"map_shell_navigation_selection_and_placement_contract",
+         testMapShellNavigationSelectionAndPlacementContract},
         {"parent_directories_on_save", testParentDirectoriesCreatedOnSave},
         {"single_instance_ipc_and_quit", testSingleInstanceIpcAndQuit},
         {"qt_paths_and_xdg_locations", testQtPathsAndXdgLocations},

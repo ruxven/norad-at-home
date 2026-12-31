@@ -4,12 +4,15 @@
 #include "map-selection.hpp"
 
 #include <QImage>
+#include <QPoint>
 #include <QWidget>
 
 #include <functional>
 #include <vector>
 
+class QMouseEvent;
 class QTimer;
+class QWheelEvent;
 
 namespace hud::qt {
 
@@ -22,6 +25,17 @@ public:
     ~MapCanvas() override;
 
     void setOnResize(std::function<void()> callback) { onResize_ = std::move(callback); }
+    // Interactive shell hooks. The canvas owns pointer/wheel handling and
+    // reports map-space pan deltas, zoom steps and picked map keys; the
+    // controller owns the navigation/config state and replies with a snapshot.
+    std::function<void(double steps)> onZoom;
+    std::function<void(double eastMiles, double northMiles)> onPanBy;
+    std::function<void(const hud::MapKey& key)> onSelect;
+
+    // Update the persistent renderer's selection so the next snapshot draws
+    // the inspector for the chosen mark. An empty key clears the selection.
+    void setSelection(const hud::MapKey& key);
+    const hud::MapKey& selection() const { return view_.manual.selected; }
 
     // Set the windowed camera/manual state before computing plotAspect, then
     // return the plot aspect used by mapSelection()'s windowAspect.
@@ -50,6 +64,10 @@ protected:
     void resizeEvent(QResizeEvent* event) override;
     void showEvent(QShowEvent* event) override;
     void hideEvent(QHideEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
 
 private:
     void renderFrame();
@@ -66,6 +84,10 @@ private:
     bool dirty_ = false;
     bool rendering_ = false;
     bool paused_ = false;
+    bool pressing_ = false;
+    bool dragging_ = false;
+    QPoint pressPos_;
+    QPoint lastPos_;
 };
 
 } // namespace hud::qt

@@ -18,9 +18,12 @@ class QSystemTrayIcon;
 class QThread;
 class QTimer;
 
+namespace hud { struct MapKey; }
+
 namespace hud::qt {
 
-class MapPlaceholder;
+class MapWindow;
+
 class OverlayWidget;
 class SaverWidget;
 class SaverWindow;
@@ -89,7 +92,7 @@ public:
     QString displayId() const { return displayId_; }
 
     OverlayWidget* overlay() const { return overlay_; }
-    MapPlaceholder* mapWindow() const { return mapWindow_; }
+    MapWindow* mapWindow() const { return mapWindow_; }
     SettingsDialog* settingsWindow() const { return settingsWindow_; }
     SaverWindow* saverWindow() const { return saverWindow_; }
     SaverWidget* saverWidget() const { return saverWidget_; }
@@ -122,6 +125,12 @@ private:
     QString placeholderSummary() const;
     Config mapConfig();
     void updateMap();
+    void mapFocusRequested(Metric requested, bool toggle);
+    void zoomMap(double steps);
+    void panMapBy(double eastMiles, double northMiles);
+    void selectMap(const hud::MapKey& key);
+    void recenterMap();
+    void resetMapViewState();
     void pollSample(const Config& active, Tick now);
     void updateTraffic(const Config& active, Tick now, Tick utc);
     void updateLaunch(const Config& active, Tick now);
@@ -143,6 +152,7 @@ private:
     bool saveFailedNotified_ = false;
     MapSelectionState mapSelection_;
     bool mapSelectionValid_ = false;
+    bool mapAlertFilter_ = false;
     unsigned activeMask_ = 0;
     Mode activeMode_ = AllMode;
     bool activeMusic_ = true;
@@ -181,7 +191,7 @@ private:
     bool discardAddress_ = false;
 
     OverlayWidget* overlay_ = nullptr;
-    MapPlaceholder* mapWindow_ = nullptr;
+    MapWindow* mapWindow_ = nullptr;
     SettingsDialog* settingsWindow_ = nullptr;
     SaverWindow* saverWindow_ = nullptr;
     SaverWidget* saverWidget_ = nullptr;

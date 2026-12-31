@@ -1,12 +1,15 @@
 #include "map_canvas.hpp"
 
+#include <QMouseEvent>
 #include <QPainter>
 #include <QResizeEvent>
 #include <QShowEvent>
 #include <QTimer>
+#include <QWheelEvent>
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 
 namespace hud::qt {
 
@@ -17,6 +20,11 @@ MapCanvas::MapCanvas(QWidget* parent) : QWidget(parent) {
 }
 
 MapCanvas::~MapCanvas() = default;
+
+void MapCanvas::setSelection(const hud::MapKey& key) {
+    view_.manual.setSelection(key);
+    dirty_ = true;
+}
 
 void MapCanvas::ensureTimer() {
     if (timer_) return;
@@ -145,6 +153,110 @@ void MapCanvas::showEvent(QShowEvent* event) {
 void MapCanvas::hideEvent(QHideEvent* event) {
     QWidget::hideEvent(event);
     if (timer_) timer_->stop();
+}
+
+void MapCanvas::mousePressEvent(QMouseEvent* event) {
+    if (event->button() != Qt::LeftButton || !hasFrame_ || paused_) {
+        QWidget::mousePressEvent(event);
+        return;
+    }
+    const int w = std::max(1, width());
+    const int h = std::max(1, height());
+    const float vx = float(event->position().x()) * view_.width / w;
+    const float vy = float(event->position().y()) * view_.height / h;
+    const auto& plot = picks_.plot;
+    if (vx < plot.left || vy < plot.top || vx >= plot.right || vy >= plot.bottom) {
+        QWidget::mousePressEvent(event);
+        return;
+    }
+    pressing_ = true;
+    dragging_ = false;
+    pressPos_ = event->position().toPoint();
+    lastPos_ = pressPos_;
+    event->accept();
+}
+
+void MapCanvas::mouseMoveEvent(QMouseEvent* event) {
+    if (!pressing_ || paused_) {
+        QWidget::mouseMoveEvent(event);
+        return;
+    }
+    const QPoint pos = event->position().toPoint();
+    const int dx = pos.x() - lastPos_.x();
+    const int dy = pos.y() - lastPos_.y();
+    if (!dragging_ &&
+        std::abs(pos.x() - pressPos_.x()) < 4 &&
+        std::abs(pos.y() - pressPos_.y()) < 4) {
+        event->accept();
+        return;
+    }
+    if (dx == 0 && dy == 0) {
+        event->accept();
+        return;
+    }
+    dragging_ = true;
+    setCursor(Qt::SizeAllCursor);
+    const auto& plot = picks_.plot;
+    const double plotHeight = std::max(1.0, double(plot.bottom - plot.top));
+    const double milesPerViewPixel = 2.0 * view_.manual.miles / plotHeight;
+    const int w = std::max(1, width());
+    const int h = std::max(1, height());
+    const double vx = double(dx) * view_.width / w;
+    const double vy = double(dy) * view_.height / h;
+    // Dragging the map right moves the camera west; dragging down moves north.
+    const double east = -vx * milesPerViewPixel;
+    const double north = vy * milesPerViewPixel;
+    lastPos_ = pos;
+    if (onPanBy) onPanBy(east, north);
+    event->accept();
+}
+
+void MapCanvas::mouseReleaseEvent(QMouseEvent* event) {
+    if (event->button() != Qt::LeftButton || !pressing_) {
+        QWidget::mouseReleaseEvent(event);
+        return;
+    }
+    const bool moved = dragging_;
+    pressing_ = false;
+    dragging_ = false;
+    unsetCursor();
+    if (!moved && !paused_) {
+        const int w = std::max(1, width());
+        const int h = std::max(1, height());
+        const float sx = float(view_.width) / w;
+        const float sy = float(view_.height) / h;
+        const float vx = float(event->position().x()) * sx;
+        const float vy = float(event->position().y()) * sy;
+        const auto& plot = picks_.plot;
+        const bool inside = vx >= plot.left && vy >= plot.top &&
+                            vx < plot.right && vy < plot.bottom;
+        const MapPicks::Mark* mark = inside
+            ? picks_.nearest(vx, vy, 10.f * std::min(sx, sy))
+            : nullptr;
+        hud::MapKey key;
+        if (mark) key = mark->key;
+        if (onSelect) onSelect(key);
+    }
+    event->accept();
+}
+
+void MapCanvas::wheelEvent(QWheelEvent* event) {
+    if (paused_ || !hasFrame_) {
+        QWidget::wheelEvent(event);
+        return;
+    }
+    const int w = std::max(1, width());
+    const int h = std::max(1, height());
+    const float vx = float(event->position().x()) * view_.width / w;
+    const float vy = float(event->position().y()) * view_.height / h;
+    const auto& plot = picks_.plot;
+    if (vx < plot.left || vy < plot.top || vx >= plot.right || vy >= plot.bottom) {
+        QWidget::wheelEvent(event);
+        return;
+    }
+    const double steps = double(event->angleDelta().y()) / 120.0;
+    if (steps != 0.0 && onZoom) onZoom(steps);
+    event->accept();
 }
 
 } // namespace hud::qt
